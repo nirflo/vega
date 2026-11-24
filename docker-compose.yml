@@ -1,0 +1,11 @@
+services:
+  collector:
+    build: .
+    command: collector --db /data/hot.db
+    volumes: [ "./data:/data" ]
+    restart: unless-stopped
+  exporter:
+    build: .
+    command: exporter --db /data/hot.db --out /data/parquet --loop-sec 300
+    volumes: [ "./data:/data" ]
+    restart: unless-stopped
