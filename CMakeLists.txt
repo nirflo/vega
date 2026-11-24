@@ -1,0 +1,25 @@
+cmake_minimum_required(VERSION 3.20)
+project(hotcool CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+add_compile_options(-Wall -Wextra)
+
+find_package(SQLite3 REQUIRED)
+find_package(Threads REQUIRED)
+
+add_executable(collector src/collector.cpp)
+target_link_libraries(collector SQLite::SQLite3 Threads::Threads)
+
+# Exporter butuh DuckDB (libduckdb + duckdb.hpp). Dilewati kalau tidak ketemu.
+find_library(DUCKDB_LIB duckdb)
+find_path(DUCKDB_INC duckdb.hpp)
+if(DUCKDB_LIB AND DUCKDB_INC)
+  add_executable(exporter src/exporter.cpp)
+  target_include_directories(exporter PRIVATE ${DUCKDB_INC})
+  target_link_libraries(exporter ${DUCKDB_LIB} SQLite::SQLite3 Threads::Threads)
+else()
+  message(WARNING "DuckDB tidak ditemukan, target exporter dilewati")
+endif()

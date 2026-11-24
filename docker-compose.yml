@@ -1,11 +1,25 @@
+x-common: &common
+  build: .
+  user: "${UID:-1000}:${GID:-1000}"     
+  volumes: ["./data:/data"]
+  restart: unless-stopped
+
 services:
   collector:
-    build: .
+    <<: *common
     command: collector --db /data/hot.db
-    volumes: [ "./data:/data" ]
-    restart: unless-stopped
+    network_mode: host                  
+    stop_grace_period: 15s              
+
   exporter:
-    build: .
+    <<: *common
     command: exporter --db /data/hot.db --out /data/parquet --loop-sec 300
-    volumes: [ "./data:/data" ]
-    restart: unless-stopped
+
+  query:                                
+    <<: *common
+    profiles: ["tools"]
+    restart: "no"
+    entrypoint: ["duckdb", "-init", "/query.sql"]
+    volumes: ["./data:/data", "./query.sql:/query.sql:ro"]
+    stdin_open: true
+    tty: true

@@ -1,0 +1,126 @@
+#pragma once
+#include <sqlite3.h>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#include "types.hpp"
+
+// Hot tier di SQLite (WAL). Dipakai collector (tulis) dan exporter (watermark/trim).
+class HotStore {
+ public:
+  explicit HotStore(const std::string& path) {
+    if (sqlite3_open(path.c_str(), &db_) != SQLITE_OK) fail("open");
+    sqlite3_busy_timeout(db_, 10000);
+    exec("PRAGMA journal_mode=WAL;"
+         "PRAGMA synchronous=NORMAL;"
+         "PRAGMA cache_size=-65536;");  // 64 MB
+    // PK (ts, sym): insert hampir selalu append di ujung B-tree,
+    // range scan per waktu murah, trim per waktu murah.
+    exec("CREATE TABLE IF NOT EXISTS ticks("
+         " ts INTEGER NOT NULL, sym INTEGER NOT NULL,"
+         " bid_px INTEGER, ask_px INTEGER, bid_qty INTEGER, ask_qty INTEGER,"
+         " PRIMARY KEY(ts, sym)) WITHOUT ROWID;"
+         "CREATE TABLE IF NOT EXISTS symbols(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);"
+         "CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v INTEGER) WITHOUT ROWID;"
+         "INSERT OR IGNORE INTO meta VALUES('wm',0);"
+         "CREATE TABLE IF NOT EXISTS gaps(sym INTEGER, from_ts INTEGER, to_ts INTEGER);");
+  }
+  ~HotStore() {
+    if (ins_) sqlite3_finalize(ins_);
+    sqlite3_close(db_);
+  }
+  HotStore(const HotStore&) = delete;
+  HotStore& operator=(const HotStore&) = delete;
+
+  void register_symbols(const std::vector<std::string>& names) {
+    exec("BEGIN");
+    sqlite3_stmt* st = prepare("INSERT OR IGNORE INTO symbols(id,name) VALUES(?,?)");
+    for (size_t i = 0; i < names.size(); ++i) {
+      sqlite3_bind_int(st, 1, (int)i);
+      sqlite3_bind_text(st, 2, names[i].c_str(), -1, SQLITE_STATIC);
+      step_done(st);
+      sqlite3_reset(st);
+    }
+    sqlite3_finalize(st);
+    exec("COMMIT");
+  }
+
+  // Satu batch = satu transaksi. INSERT OR IGNORE => backfill/replay aman diulang.
+  void insert_batch(const Tick* t, size_t n) {
+    if (!ins_)
+      ins_ = prepare("INSERT OR IGNORE INTO ticks VALUES(?,?,?,?,?,?)");
+    exec("BEGIN");
+    try {
+      for (size_t i = 0; i < n; ++i) {
+        sqlite3_bind_int64(ins_, 1, t[i].ts);
+        sqlite3_bind_int(ins_, 2, t[i].sym);
+        sqlite3_bind_int64(ins_, 3, t[i].bid_px);
+        sqlite3_bind_int64(ins_, 4, t[i].ask_px);
+        sqlite3_bind_int64(ins_, 5, t[i].bid_qty);
+        sqlite3_bind_int64(ins_, 6, t[i].ask_qty);
+        step_done(ins_);
+        sqlite3_reset(ins_);
+      }
+    } catch (...) {
+      sqlite3_reset(ins_);
+      sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+      throw;
+    }
+    exec("COMMIT");
+  }
+
+  // sym = -1 berarti semua simbol. Rentang inklusif, dalam ns.
+  void insert_gap(int sym, int64_t from_ts, int64_t to_ts) {
+    exec(("INSERT INTO gaps VALUES(" + std::to_string(sym) + "," +
+          std::to_string(from_ts) + "," + std::to_string(to_ts) + ")").c_str());
+  }
+
+  // --- dipakai collector & exporter ---
+  int64_t watermark() { return query_i64("SELECT v FROM meta WHERE k='wm'"); }
+  int64_t min_ts() { return query_i64("SELECT COALESCE(MIN(ts),0) FROM ticks"); }
+  int64_t max_ts() { return query_i64("SELECT COALESCE(MAX(ts),0) FROM ticks"); }
+
+  void set_watermark(int64_t wm) {
+    exec(("UPDATE meta SET v=" + std::to_string(wm) + " WHERE k='wm'").c_str());
+  }
+  // Hapus [from,to) per potongan kecil supaya WAL & lock writer tidak membengkak.
+  void delete_range(int64_t from, int64_t to, int64_t step = 60'000'000'000LL) {
+    for (int64_t a = from; a < to; a += step) {
+      int64_t b = a + step < to ? a + step : to;
+      exec(("DELETE FROM ticks WHERE ts>=" + std::to_string(a) +
+            " AND ts<" + std::to_string(b)).c_str());
+    }
+    sqlite3_wal_checkpoint_v2(db_, nullptr, SQLITE_CHECKPOINT_PASSIVE, nullptr, nullptr);
+  }
+
+ private:
+  [[noreturn]] void fail(const char* what) {
+    throw std::runtime_error(std::string("sqlite ") + what + ": " + sqlite3_errmsg(db_));
+  }
+  void exec(const char* sql) {
+    char* err = nullptr;
+    if (sqlite3_exec(db_, sql, nullptr, nullptr, &err) != SQLITE_OK) {
+      std::string m = err ? err : "?";
+      sqlite3_free(err);
+      throw std::runtime_error("sqlite exec: " + m);
+    }
+  }
+  sqlite3_stmt* prepare(const char* sql) {
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) fail("prepare");
+    return st;
+  }
+  void step_done(sqlite3_stmt* st) {
+    if (sqlite3_step(st) != SQLITE_DONE) fail("step");
+  }
+  int64_t query_i64(const char* sql) {
+    sqlite3_stmt* st = prepare(sql);
+    int64_t v = 0;
+    if (sqlite3_step(st) == SQLITE_ROW) v = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+    return v;
+  }
+  sqlite3* db_ = nullptr;
+  sqlite3_stmt* ins_ = nullptr;
+};
