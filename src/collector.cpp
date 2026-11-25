@@ -1,11 +1,21 @@
 // collector: Feed -> SPSC queue -> writer thread -> SQLite hot (WAL)
 // Mendeteksi detik yang terlewat (termasuk downtime saat restart) dan mencatatnya ke tabel gaps.
+//
+//   --feed sim|binance   (default sim)
+//   --symbols N          sim: jumlah simbol (default 2500); binance: ambil N simbol merata (default: semua)
+//   --conns N            jumlah koneksi WebSocket Binance (default 3)
+//   --rest-host H        default data-api.binance.vision
+//   --sbe-host H         default stream-sbe.binance.com
+//   env BINANCE_API_KEY  wajib untuk --feed binance
+#include <boost/json/src.hpp>  // Boost.JSON header-only: cukup di SATU translation unit
+
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <utility>
+#include "binance_feed.hpp"
 #include "feed.hpp"
 #include "hot_store.hpp"
 
@@ -16,31 +26,68 @@ static void on_sig(int) { g_stop = true; }
 
 int main(int argc, char** argv) {
   std::string db_path = "hot.db";
-  int n_sym = 2500;
+  std::string feed_kind = "sim";
+  int n_sym = -1;  // -1 = default per jenis feed
+  vega::BinanceConfig bcfg;
   for (int i = 1; i < argc; ++i) {
     if (!strcmp(argv[i], "--db") && i + 1 < argc) db_path = argv[++i];
     else if (!strcmp(argv[i], "--symbols") && i + 1 < argc) n_sym = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--feed") && i + 1 < argc) feed_kind = argv[++i];
+    else if (!strcmp(argv[i], "--conns") && i + 1 < argc) bcfg.connections = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--rest-host") && i + 1 < argc) bcfg.rest_host = argv[++i];
+    else if (!strcmp(argv[i], "--sbe-host") && i + 1 < argc) bcfg.sbe_host = argv[++i];
   }
   std::signal(SIGINT, on_sig);
   std::signal(SIGTERM, on_sig);
 
   try {
     HotStore store(db_path);
-    std::vector<std::string> names;
-    for (int i = 0; i < n_sym; ++i) {
-      char b[32];
-      snprintf(b, sizeof b, "SYM%04dUSDT", i);
-      names.emplace_back(b);
+    std::unique_ptr<Feed> feed;
+    size_t n_feed = 0;
+
+    if (feed_kind == "sim") {
+      int n = n_sym > 0 ? n_sym : 2500;
+      std::vector<std::string> names;
+      for (int i = 0; i < n; ++i) {
+        char b[32];
+        snprintf(b, sizeof b, "SYM%04dUSDT", i);
+        names.emplace_back(b);
+      }
+      store.register_symbols(names);
+      feed = std::make_unique<SimFeed>(n);
+      n_feed = (size_t)n;
+    } else if (feed_kind == "binance") {
+      const char* key = getenv("BINANCE_API_KEY");
+      if (!key || !*key) {
+        fprintf(stderr, "fatal: env BINANCE_API_KEY belum di-set\n");
+        return 1;
+      }
+      bcfg.api_key = key;  // tidak pernah dicetak
+      auto names = vega::fetch_universe(bcfg.rest_host);
+      if (names.empty()) throw std::runtime_error("universe kosong");
+      if (n_sym > 0 && (size_t)n_sym < names.size()) names = vega::pick_evenly(names, (size_t)n_sym);
+      auto ids = store.resolve_symbols(names);
+      fprintf(stderr, "universe: %zu symbols\n", names.size());
+      n_feed = names.size();
+      feed = std::make_unique<vega::BinanceSbeFeed>(bcfg, names, ids);
+    } else {
+      fprintf(stderr, "fatal: --feed harus sim atau binance\n");
+      return 1;
     }
-    store.register_symbols(names);
 
     TickQueue q;
-    std::unique_ptr<Feed> feed = std::make_unique<SimFeed>(n_sym);
-    std::thread feed_th([&] { feed->run(q, g_stop); });
+    std::thread feed_th([&] {
+      try {
+        feed->run(q, g_stop);
+      } catch (const std::exception& e) {
+        fprintf(stderr, "fatal (feed): %s\n", e.what());
+        g_stop = true;
+      }
+    });
 
     // Writer: kumpulkan, flush tiap ~1 detik sebagai 1 transaksi.
     std::vector<Tick> batch;
-    batch.reserve(n_sym * 2);
+    batch.reserve(n_feed * 2 + 16);
     auto last = std::chrono::steady_clock::now();
     uint64_t total = 0;
     // Mulai dari ts terakhir di DB, jadi downtime saat restart juga tercatat sebagai gap.

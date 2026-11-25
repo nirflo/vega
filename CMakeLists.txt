@@ -9,9 +9,12 @@ add_compile_options(-Wall -Wextra)
 
 find_package(SQLite3 REQUIRED)
 find_package(Threads REQUIRED)
+find_package(OpenSSL REQUIRED)
+find_package(Boost REQUIRED)   # header-only: Asio, Beast, JSON
 
 add_executable(collector src/collector.cpp)
-target_link_libraries(collector SQLite::SQLite3 Threads::Threads)
+target_link_libraries(collector SQLite::SQLite3 Threads::Threads
+                      OpenSSL::SSL OpenSSL::Crypto Boost::headers)
 
 # Exporter butuh DuckDB (libduckdb + duckdb.hpp). Dilewati kalau tidak ketemu.
 find_library(DUCKDB_LIB duckdb)

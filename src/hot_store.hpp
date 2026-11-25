@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include "types.hpp"
 
@@ -33,6 +34,7 @@ class HotStore {
   HotStore(const HotStore&) = delete;
   HotStore& operator=(const HotStore&) = delete;
 
+  // Untuk simulator: id = indeks.
   void register_symbols(const std::vector<std::string>& names) {
     exec("BEGIN");
     sqlite3_stmt* st = prepare("INSERT OR IGNORE INTO symbols(id,name) VALUES(?,?)");
@@ -44,6 +46,48 @@ class HotStore {
     }
     sqlite3_finalize(st);
     exec("COMMIT");
+  }
+
+  // Untuk feed nyata: id stabil antar restart. Nama yang sudah ada memakai id lamanya,
+  // nama baru mendapat max(id)+1 (id tidak pernah dipakai ulang). Hasil sejajar dengan `names`.
+  std::vector<int32_t> resolve_symbols(const std::vector<std::string>& names) {
+    std::unordered_map<std::string, int32_t> have;
+    int32_t next_id = 0;
+    {
+      sqlite3_stmt* st = prepare("SELECT id,name FROM symbols");
+      while (sqlite3_step(st) == SQLITE_ROW) {
+        int32_t id = sqlite3_column_int(st, 0);
+        const unsigned char* nm = sqlite3_column_text(st, 1);
+        if (nm) have.emplace(reinterpret_cast<const char*>(nm), id);
+        if (id >= next_id) next_id = id + 1;
+      }
+      sqlite3_finalize(st);
+    }
+    std::vector<int32_t> ids;
+    ids.reserve(names.size());
+    exec("BEGIN");
+    sqlite3_stmt* ins = nullptr;
+    try {
+      ins = prepare("INSERT INTO symbols(id,name) VALUES(?,?)");
+      for (const auto& n : names) {
+        auto it = have.find(n);
+        if (it != have.end()) { ids.push_back(it->second); continue; }
+        int32_t id = next_id++;
+        sqlite3_bind_int(ins, 1, id);
+        sqlite3_bind_text(ins, 2, n.c_str(), -1, SQLITE_TRANSIENT);
+        step_done(ins);
+        sqlite3_reset(ins);
+        have.emplace(n, id);
+        ids.push_back(id);
+      }
+    } catch (...) {
+      if (ins) sqlite3_finalize(ins);
+      sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+      throw;
+    }
+    sqlite3_finalize(ins);
+    exec("COMMIT");
+    return ids;
   }
 
   // Satu batch = satu transaksi. INSERT OR IGNORE => backfill/replay aman diulang.

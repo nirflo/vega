@@ -1,21 +1,23 @@
 x-common: &common
   build: .
-  user: "${UID:-1000}:${GID:-1000}"     
+  user: "${UID:-1000}:${GID:-1000}"
   volumes: ["./data:/data"]
   restart: unless-stopped
 
 services:
   collector:
     <<: *common
-    command: collector --db /data/hot.db
-    network_mode: host                  
-    stop_grace_period: 15s              
+    command: collector --db /data/hot.db --feed binance --conns 3
+    environment:
+      BINANCE_API_KEY: ${BINANCE_API_KEY:?isi BINANCE_API_KEY di .env}
+    network_mode: host
+    stop_grace_period: 15s
 
   exporter:
     <<: *common
     command: exporter --db /data/hot.db --out /data/parquet --loop-sec 300
 
-  query:                                
+  query:
     <<: *common
     profiles: ["tools"]
     restart: "no"
