@@ -1,0 +1,75 @@
+# ---------- Rahasia dan kredensial ----------
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.ppk
+id_rsa*
+id_ed25519*
+secrets/
+
+# ---------- Data runtime (hot SQLite, Parquet, DuckDB) ----------
+/data/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.duckdb
+*.duckdb.wal
+*.parquet
+*.arrow
+*.feather
+*.tmp
+
+# ---------- Build C++ ----------
+/build/
+/build-*/
+/cmake-build-*/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+/compile_commands.json
+.cache/
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+
+# ---------- Log, core dump, profiling ----------
+*.log
+/core
+core.[0-9]*
+vgcore.*
+perf.data*
+callgrind.out.*
+massif.out.*
+
+# ---------- Python (tools/) ----------
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+
+# ---------- Editor dan OS ----------
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+*:Zone.Identifier
+
+# ---------- Docker (override lokal) ----------
+docker-compose.override.yml
+compose.override.yml
