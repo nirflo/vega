@@ -72,4 +72,4 @@ Thumbs.db
 
 # ---------- Docker (override lokal) ----------
 docker-compose.override.yml
-compose.override.yml
+compose.override.ymlthird_party/
