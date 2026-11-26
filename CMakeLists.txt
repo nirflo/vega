@@ -16,6 +16,10 @@ add_executable(collector src/collector.cpp)
 target_link_libraries(collector SQLite::SQLite3 Threads::Threads
                       OpenSSL::SSL OpenSSL::Crypto Boost::headers)
 
+# Pengukur kesehatan data (read-only), terpisah dari collector.
+add_executable(soak_check src/soak_check.cpp)
+target_link_libraries(soak_check SQLite::SQLite3 Threads::Threads)
+
 # Exporter butuh DuckDB (libduckdb + duckdb.hpp).
 # Dicari dulu di third_party/duckdb (khusus project ini), baru path sistem.
 # Dilewati kalau tidak ketemu.
@@ -24,7 +28,7 @@ find_library(DUCKDB_LIB duckdb HINTS ${DUCKDB_LOCAL})
 find_path(DUCKDB_INC duckdb.hpp HINTS ${DUCKDB_LOCAL})
 if(DUCKDB_LIB AND DUCKDB_INC)
   add_executable(exporter src/exporter.cpp)
-  target_include_directories(exporter PRIVATE ${DUCKDB_INC})
+  target_include_directories(exporter SYSTEM PRIVATE ${DUCKDB_INC})
   target_link_libraries(exporter ${DUCKDB_LIB} SQLite::SQLite3 Threads::Threads)
 else()
   message(WARNING "DuckDB tidak ditemukan, target exporter dilewati")

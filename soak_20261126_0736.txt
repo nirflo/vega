@@ -1,0 +1,15 @@
+=== Vega soak test: 30 menit ukur, 3 menit warm-up ===
+
+--- Waktu flush SQLite (ms), jendela ukur ---
+n=0
+
+--- Lag Binance -> lokal (ms), laporan 30 detik di jendela ukur ---
+lag_med: n=0
+lag_p99: n=0
+msg/s  : n=0
+
+--- Kejadian (sejak reset) ---
+baris GAP        : 0
+reconnect        : 0
+koneksi DOWN     : 0
+WARN jam         : 0
