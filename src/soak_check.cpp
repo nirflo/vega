@@ -6,7 +6,12 @@
 //   --duration-min N   default 30  (lebar jendela ukur)
 //   --expect K         jumlah simbol per detik yang diharapkan (default: otomatis dari data)
 // Kode keluar: 0 lulus, 2 gagal, 1 error.
+//
+// Catatan: exporter memindahkan jam penuh ke Parquet lalu menghapusnya dari hot DB.
+// Bagian jendela sebelum watermark dipotong dan ditandai WARN. Untuk uji bersih,
+// jalankan tanpa exporter.
 #include <sqlite3.h>
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -57,6 +62,16 @@ int main(int argc, char** argv) {
     if (sqlite3_open_v2(db_path.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK)
       throw std::runtime_error(std::string("open: ") + sqlite3_errmsg(db));
     sqlite3_busy_timeout(db, 10000);
+
+    // Exporter memindahkan jam penuh ke Parquet lalu menghapusnya dari hot DB:
+    // bagian jendela sebelum watermark tidak lagi ada di sini.
+    const int64_t wm = scalar(db, "SELECT v FROM meta WHERE k='wm'");
+    if (wm > win_start) {
+      fprintf(stderr,
+              "soak WARN: exporter sudah memindahkan data sebelum epoch %lld ke Parquet; jendela dipotong\n",
+              (long long)(wm / NS_SEC));
+      win_start = std::min(wm, win_end);
+    }
 
     const std::string range = "ts >= " + std::to_string(win_start) + " AND ts < " + std::to_string(win_end);
     const int64_t n_sym = scalar(db, "SELECT COUNT(DISTINCT sym) FROM ticks WHERE " + range);

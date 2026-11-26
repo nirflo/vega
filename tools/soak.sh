@@ -22,7 +22,7 @@ iso() { date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }
 
 docker compose down >/dev/null 2>&1
 rm -rf data/hot.db data/hot.db-wal data/hot.db-shm data/parquet
-docker compose up -d collector exporter
+docker compose up -d collector
 S=$(date +%s)
 
 docker compose run --rm --no-deps -T --entrypoint /app/soak_check collector \
