@@ -16,9 +16,11 @@ add_executable(collector src/collector.cpp)
 target_link_libraries(collector SQLite::SQLite3 Threads::Threads
                       OpenSSL::SSL OpenSSL::Crypto Boost::headers)
 
-# Pengukur kesehatan data (read-only), terpisah dari collector.
+# Alat ukur read-only, terpisah dari collector.
 add_executable(soak_check src/soak_check.cpp)
 target_link_libraries(soak_check SQLite::SQLite3 Threads::Threads)
+add_executable(lat_probe src/lat_probe.cpp)
+target_link_libraries(lat_probe SQLite::SQLite3 Threads::Threads)
 
 # Exporter butuh DuckDB (libduckdb + duckdb.hpp).
 # Dicari dulu di third_party/duckdb (khusus project ini), baru path sistem.
