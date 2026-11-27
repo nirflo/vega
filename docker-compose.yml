@@ -7,7 +7,7 @@ x-common: &common
 services:
   collector:
     <<: *common
-    command: /app/collector --db /data/hot.db --feed binance --conns 3
+    command: /app/collector --db /data/hot.db --feed binance --conns 3 --live-port 9500
     environment:
       BINANCE_API_KEY: ${BINANCE_API_KEY:?isi BINANCE_API_KEY di .env}
     volumes: ["./data:/data", "./build:/app:ro"]
