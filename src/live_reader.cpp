@@ -2,10 +2,15 @@
 // Pakai: ./build/live_reader [--host 127.0.0.1] [--port 9500] [--symbol BTCUSDT]
 //                            [--count 30] [--sample-ms 60] [--quiet]
 //
+// Satu bucket = satu detik, berisi satu baris per simbol. Collector boleh mengirim satu bucket
+// dalam beberapa frame (mis. saat ada hambatan sesaat), jadi alat ini menggabungkan frame per bucket.
+//
 // Metrik (semua memakai jam lokal yang sama, jadi bebas offset jam Binance):
-//   bucket_to_arrival_ms : jam lokal saat frame tiba - label detik bucket
-//   post_sample_ms       : bucket_to_arrival_ms - sample-ms (waktu setelah pengambilan sampel:
-//                          antre, flush, siaran TCP). Ini bagian yang bisa dikurangi di collector.
+//   bucket_to_arrival_ms : frame PERTAMA bucket tiba - label detik bucket
+//   bucket_complete_ms   : baris TERAKHIR bucket tiba - label detik bucket (saat model bisa memakai bucket penuh)
+//   post_sample_ms       : bucket_complete_ms - sample-ms (antre, flush, siaran TCP di collector)
+//   buckets split        : bucket yang tiba dalam lebih dari satu frame
+//   buckets incomplete   : bucket yang diganti bucket berikutnya sebelum barisnya lengkap
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -56,6 +61,14 @@ static void print_stats(const char* name, std::vector<double> v) {
          name, v.size(), v.front(), q(0.5), q(0.95), v.back());
 }
 
+struct BucketState {
+  int64_t ts = 0;         // label bucket (ns)
+  size_t rows = 0;
+  size_t frames = 0;
+  bool done = false;      // sudah lengkap dan dicatat
+  void reset(int64_t t) { ts = t; rows = 0; frames = 0; done = false; }
+};
+
 int main(int argc, char** argv) {
   std::string host = "127.0.0.1", symbol = "BTCUSDT";
   int port = 9500, count = 30;
@@ -84,11 +97,20 @@ int main(int argc, char** argv) {
   if (!quiet) printf("terhubung ke %s:%d\n", host.c_str(), port);
 
   int32_t sid = -1;
-  std::vector<double> arrival, post;
-  size_t rows_min = SIZE_MAX, rows_max = 0, missing = 0;
-  int64_t prev_bucket = 0;
+  size_t expected = 0;  // jumlah simbol (baris per bucket penuh)
+  std::vector<double> first_ms, complete_ms, post_ms;
+  std::vector<size_t> totals;
+  size_t split = 0, incomplete = 0, missing = 0;
+  int64_t prev_done_bucket = 0;
+  BucketState cur;
+  int done_count = 0;
   std::vector<char> payload;
-  while ((int)arrival.size() < count) {
+
+  auto close_bucket = [&]() {  // dipanggil saat bucket diganti
+    if (cur.ts != 0 && !cur.done) { ++incomplete; totals.push_back(cur.rows); }
+  };
+
+  while (done_count < count) {
     uint32_t hdr[2];
     if (!read_exact(fd, hdr, 8)) { fprintf(stderr, "koneksi ditutup server\n"); break; }
     payload.resize(hdr[1]);
@@ -98,6 +120,7 @@ int main(int argc, char** argv) {
     if (hdr[0] == 1) {
       std::string js(payload.begin(), payload.end());
       std::string names = array_of(js, "names"), ids = array_of(js, "ids");
+      expected = names.empty() ? 0 : (size_t)std::count(names.begin(), names.end(), ',') + 1;
       size_t idx = 0, pos = 0, found = std::string::npos;
       const std::string want = "\"" + symbol + "\"";
       while (pos < names.size()) {
@@ -115,34 +138,54 @@ int main(int argc, char** argv) {
           pos = c + 1;
         }
       }
-      if (!quiet) printf("tabel simbol diterima; %s -> id %d\n", symbol.c_str(), sid);
+      if (!quiet)
+        printf("tabel simbol diterima: %zu simbol; %s -> id %d\n", expected, symbol.c_str(), sid);
     } else if (hdr[0] == 2) {
       size_t n = hdr[1] / sizeof(Tick);
       if (n == 0) continue;
       const Tick* t = (const Tick*)payload.data();
-      int64_t bucket = t[n - 1].ts / 1000000000LL;
-      double ms = (double)(now - t[n - 1].ts) / 1e6;
-      arrival.push_back(ms);
-      post.push_back(ms - sample_ms);
-      rows_min = std::min(rows_min, n);
-      rows_max = std::max(rows_max, n);
-      if (prev_bucket && bucket > prev_bucket + 1) missing += (size_t)(bucket - prev_bucket - 1);
-      prev_bucket = bucket;
+      int64_t ts = t[n - 1].ts;
+      if (ts != cur.ts) {
+        close_bucket();
+        cur.reset(ts);
+      }
+      ++cur.frames;
+      cur.rows += n;
+      double ms = (double)(now - ts) / 1e6;
+      if (cur.frames == 1) first_ms.push_back(ms);
+
       if (!quiet) {
-        printf("bucket=%lld baris=%zu tiba=%.1f ms post_sample=%.1f ms",
-               (long long)bucket, n, ms, ms - sample_ms);
+        printf("bucket=%lld frame=%zu baris=%zu total=%zu tiba=%.1f ms",
+               (long long)(ts / 1000000000LL), cur.frames, n, cur.rows, ms);
         for (size_t i = 0; i < n; ++i)
           if (t[i].sym == sid)
             printf(" | %s bid=%.8g ask=%.8g", symbol.c_str(), t[i].bid_px * 1e-8, t[i].ask_px * 1e-8);
         printf("\n");
       }
+
+      if (!cur.done && expected && cur.rows >= expected) {
+        cur.done = true;
+        complete_ms.push_back(ms);
+        post_ms.push_back(ms - sample_ms);
+        totals.push_back(cur.rows);
+        if (cur.frames > 1) ++split;
+        int64_t b = ts / 1000000000LL;
+        if (prev_done_bucket && b > prev_done_bucket + 1) missing += (size_t)(b - prev_done_bucket - 1);
+        prev_done_bucket = b;
+        ++done_count;
+      }
     }
   }
   ::close(fd);
 
-  print_stats("bucket_to_arrival_ms", arrival);
-  print_stats("post_sample_ms", post);
-  if (!arrival.empty())
-    printf("live rows_per_bucket min=%zu max=%zu missing_buckets=%zu\n", rows_min, rows_max, missing);
+  print_stats("bucket_to_arrival_ms", first_ms);
+  print_stats("bucket_complete_ms", complete_ms);
+  print_stats("post_sample_ms", post_ms);
+  if (!totals.empty()) {
+    auto mm = std::minmax_element(totals.begin(), totals.end());
+    printf("live rows_per_bucket min=%zu max=%zu\n", *mm.first, *mm.second);
+  }
+  printf("live buckets complete=%zu split=%zu incomplete=%zu missing=%zu\n",
+         complete_ms.size(), split, incomplete, missing);
   return 0;
 }
