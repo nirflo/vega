@@ -1,7 +1,5 @@
-// collector: Feed -> SPSC queue -> thread publisher -> (a) siaran TCP ke model, (b) antrean ke thread DB
-//                                                      thread DB -> SQLite hot (WAL)
+// collector: Feed -> SPSC queue -> writer thread -> SQLite hot (WAL)
 // Mendeteksi detik yang terlewat (termasuk downtime saat restart) dan mencatatnya ke tabel gaps.
-// Siaran ke model tidak pernah menunggu SQLite: hambatan disk hanya menambah antrean di thread DB.
 //
 //   --feed sim|binance   (default sim)
 //   --symbols N          sim: jumlah simbol (default 2500); binance: ambil N simbol merata (default: semua)
@@ -12,14 +10,11 @@
 //   env BINANCE_API_KEY  wajib untuk --feed binance
 #include <boost/json/src.hpp>  // Boost.JSON header-only: cukup di SATU translation unit
 
-#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
 #include <memory>
-#include <mutex>
 #include <utility>
 #include "binance_feed.hpp"
 #include "feed.hpp"
@@ -32,8 +27,6 @@ static constexpr int64_t NS_SEC = 1'000'000'000LL;
 static constexpr int kSettleMs = 10;
 // Tidur saat antrean kosong.
 static constexpr int kIdleUs = 200;
-// Peringatan bila thread DB tertinggal sebanyak ini (kelipatannya) bucket.
-static constexpr size_t kBacklogWarn = 10;
 
 static std::atomic<bool> g_stop{false};
 static void on_sig(int) { g_stop = true; }
@@ -56,7 +49,6 @@ int main(int argc, char** argv) {
   std::signal(SIGINT, on_sig);
   std::signal(SIGTERM, on_sig);
 
-  int exit_code = 0;
   try {
     HotStore store(db_path);
     std::unique_ptr<Feed> feed;
@@ -107,63 +99,6 @@ int main(int argc, char** argv) {
       }
     }
 
-    // Thread DB: menerima bucket dari publisher dan menulisnya ke SQLite.
-    // Dari titik ini hanya thread ini yang menyentuh `store`.
-    std::mutex job_mu;
-    std::condition_variable job_cv;
-    std::deque<std::vector<Tick>> jobs;
-    bool publisher_done = false;
-    std::atomic<bool> db_failed{false};
-
-    std::thread db_th([&] {
-      try {
-        // Mulai dari ts terakhir di DB, jadi downtime saat restart juga tercatat sebagai gap.
-        int64_t last_ts = store.max_ts();
-        uint64_t total = 0;
-        for (;;) {
-          std::vector<Tick> rows;
-          {
-            std::unique_lock<std::mutex> lk(job_mu);
-            job_cv.wait(lk, [&] { return !jobs.empty() || publisher_done; });
-            if (jobs.empty()) break;  // publisher selesai dan antrean habis
-            rows = std::move(jobs.front());
-            jobs.pop_front();
-          }
-
-          // Deteksi detik yang terlewat. Feed mengisi baris urut naik menurut ts.
-          std::vector<std::pair<int64_t, int64_t>> gaps;  // [from,to] inklusif
-          for (const auto& x : rows) {
-            if (x.ts > last_ts) {
-              if (last_ts && x.ts - last_ts > NS_SEC)
-                gaps.emplace_back(last_ts + NS_SEC, x.ts - NS_SEC);
-              last_ts = x.ts;
-            }
-          }
-
-          auto t0 = std::chrono::steady_clock::now();
-          store.insert_batch(rows.data(), rows.size());
-          auto ms = std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() - t0).count();
-
-          // Gap dicatat setelah data berhasil ditulis.
-          for (const auto& g : gaps) {
-            store.insert_gap(-1, g.first, g.second);
-            fprintf(stderr, "GAP %lld..%lld (%lld detik)\n",
-                    (long long)(g.first / NS_SEC), (long long)(g.second / NS_SEC),
-                    (long long)((g.second - g.first) / NS_SEC + 1));
-          }
-
-          total += rows.size();
-          fprintf(stderr, "flush %zu rows in %.1f ms (total %llu)\n",
-                  rows.size(), ms, (unsigned long long)total);
-        }
-      } catch (const std::exception& e) {
-        fprintf(stderr, "fatal (db): %s\n", e.what());
-        db_failed = true;
-        g_stop = true;
-      }
-    });
-
     TickQueue q;
     std::thread feed_th([&] {
       try {
@@ -174,14 +109,17 @@ int main(int argc, char** argv) {
       }
     });
 
-    // Publisher: kumpulkan, lalu begitu bucket detik terbaru lengkap (n_feed baris),
-    // atau antrean diam kSettleMs, atau paling lambat 1 detik: siarkan ke model dan serahkan ke thread DB.
+    // Writer: flush begitu bucket detik terbaru lengkap (n_feed baris),
+    // atau antrean diam kSettleMs, atau paling lambat 1 detik.
     std::vector<Tick> batch;
     batch.reserve(n_feed * 2 + 16);
     auto last = std::chrono::steady_clock::now();      // flush terakhir
     auto last_got = last;                              // tick terakhir diterima
+    uint64_t total = 0;
     int64_t cur_ts = 0;      // ts bucket yang sedang diterima
     size_t cur_cnt = 0;      // jumlah baris bucket itu yang sudah diterima
+    // Mulai dari ts terakhir di DB, jadi downtime saat restart juga tercatat sebagai gap.
+    int64_t last_ts = store.max_ts();
     Tick t;
     while (!g_stop.load() || !batch.empty()) {
       bool got = false;
@@ -199,36 +137,44 @@ int main(int argc, char** argv) {
                      now - last_got >= std::chrono::milliseconds(kSettleMs);
       if (!batch.empty() &&
           (stopping || complete || settled || now - last >= std::chrono::seconds(1))) {
-        if (live) live->publish(batch.data(), batch.size());  // siarkan dulu, tanpa menunggu disk
-
-        size_t depth;
-        {
-          std::lock_guard<std::mutex> lk(job_mu);
-          jobs.push_back(std::move(batch));
-          depth = jobs.size();
+        // Deteksi detik yang terlewat. Feed mengisi batch urut naik menurut ts.
+        std::vector<std::pair<int64_t, int64_t>> gaps;  // [from,to] inklusif
+        for (const auto& x : batch) {
+          if (x.ts > last_ts) {
+            if (last_ts && x.ts - last_ts > NS_SEC)
+              gaps.emplace_back(last_ts + NS_SEC, x.ts - NS_SEC);
+            last_ts = x.ts;
+          }
         }
-        job_cv.notify_one();
-        if (depth >= kBacklogWarn && depth % kBacklogWarn == 0)
-          fprintf(stderr, "WARN db backlog %zu bucket menunggu penulisan\n", depth);
 
-        batch = std::vector<Tick>();
-        batch.reserve(n_feed * 2 + 16);
+        if (live) live->publish(batch.data(), batch.size());  // siarkan dulu, baru arsip
+
+        auto t0 = std::chrono::steady_clock::now();
+        store.insert_batch(batch.data(), batch.size());
+        auto ms = std::chrono::duration<double, std::milli>(
+                      std::chrono::steady_clock::now() - t0).count();
+
+        // Gap dicatat setelah data berhasil ditulis.
+        for (const auto& g : gaps) {
+          store.insert_gap(-1, g.first, g.second);
+          fprintf(stderr, "GAP %lld..%lld (%lld detik)\n",
+                  (long long)(g.first / NS_SEC), (long long)(g.second / NS_SEC),
+                  (long long)((g.second - g.first) / NS_SEC + 1));
+        }
+
+        total += batch.size();
+        fprintf(stderr, "flush %zu rows in %.1f ms (total %llu)\n",
+                batch.size(), ms, (unsigned long long)total);
+        batch.clear();
         last = now;
       }
       if (!got) std::this_thread::sleep_for(std::chrono::microseconds(kIdleUs));
       if (stopping && batch.empty()) break;
     }
     feed_th.join();
-    {
-      std::lock_guard<std::mutex> lk(job_mu);
-      publisher_done = true;
-    }
-    job_cv.notify_one();
-    db_th.join();  // tulis sisa antrean sebelum keluar
-    if (db_failed.load()) exit_code = 1;
   } catch (const std::exception& e) {
     fprintf(stderr, "fatal: %s\n", e.what());
     return 1;
   }
-  return exit_code;
+  return 0;
 }
