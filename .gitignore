@@ -50,6 +50,11 @@ perf.data*
 callgrind.out.*
 massif.out.*
 
+# ---------- Laporan latency dan soak ----------
+/latency_*.txt
+/soak_*.txt
+/soak_*.txt.raw
+
 # ---------- Python (tools/) ----------
 __pycache__/
 *.py[cod]
@@ -73,3 +78,4 @@ Thumbs.db
 # ---------- Docker (override lokal) ----------
 docker-compose.override.yml
 compose.override.ymlthird_party/
+

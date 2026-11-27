@@ -19,11 +19,14 @@
 #include "binance_feed.hpp"
 #include "feed.hpp"
 #include "hot_store.hpp"
-#include "live_server.hpp"  // live
+#include "live_server.hpp"
 
 static constexpr int64_t NS_SEC = 1'000'000'000LL;
-// flush selaras bucket: flush begitu antrean diam selama ini setelah bucket tiba
+// Cadangan: flush bila antrean diam selama ini setelah bucket tiba tetapi barisnya belum lengkap
+// (misalnya satu koneksi sedang mati).
 static constexpr int kSettleMs = 10;
+// Tidur saat antrean kosong.
+static constexpr int kIdleUs = 200;
 
 static std::atomic<bool> g_stop{false};
 static void on_sig(int) { g_stop = true; }
@@ -32,7 +35,7 @@ int main(int argc, char** argv) {
   std::string db_path = "hot.db";
   std::string feed_kind = "sim";
   int n_sym = -1;  // -1 = default per jenis feed
-  int live_port = 0;  // live
+  int live_port = 0;
   vega::BinanceConfig bcfg;
   for (int i = 1; i < argc; ++i) {
     if (!strcmp(argv[i], "--db") && i + 1 < argc) db_path = argv[++i];
@@ -41,7 +44,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--conns") && i + 1 < argc) bcfg.connections = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--rest-host") && i + 1 < argc) bcfg.rest_host = argv[++i];
     else if (!strcmp(argv[i], "--sbe-host") && i + 1 < argc) bcfg.sbe_host = argv[++i];
-    else if (!strcmp(argv[i], "--live-port") && i + 1 < argc) live_port = atoi(argv[++i]);  // live
+    else if (!strcmp(argv[i], "--live-port") && i + 1 < argc) live_port = atoi(argv[++i]);
   }
   std::signal(SIGINT, on_sig);
   std::signal(SIGTERM, on_sig);
@@ -50,7 +53,7 @@ int main(int argc, char** argv) {
     HotStore store(db_path);
     std::unique_ptr<Feed> feed;
     size_t n_feed = 0;
-    std::string symbols_json;  // live
+    std::string symbols_json;
 
     if (feed_kind == "sim") {
       int n = n_sym > 0 ? n_sym : 2500;
@@ -63,7 +66,7 @@ int main(int argc, char** argv) {
         sim_ids.push_back(i);
       }
       store.register_symbols(names);
-      symbols_json = make_symbols_json(names, sim_ids);  // live
+      symbols_json = make_symbols_json(names, sim_ids);
       feed = std::make_unique<SimFeed>(n);
       n_feed = (size_t)n;
     } else if (feed_kind == "binance") {
@@ -79,14 +82,14 @@ int main(int argc, char** argv) {
       auto ids = store.resolve_symbols(names);
       fprintf(stderr, "universe: %zu symbols\n", names.size());
       n_feed = names.size();
-      symbols_json = make_symbols_json(names, ids);  // live
+      symbols_json = make_symbols_json(names, ids);
       feed = std::make_unique<vega::BinanceSbeFeed>(bcfg, names, ids);
     } else {
       fprintf(stderr, "fatal: --feed harus sim atau binance\n");
       return 1;
     }
 
-    // live: siaran ke model. Gagal bind tidak menghentikan collector.
+    // Siaran ke model. Gagal bind tidak menghentikan collector.
     std::unique_ptr<LiveServer> live;
     if (live_port > 0) {
       try {
@@ -106,25 +109,34 @@ int main(int argc, char** argv) {
       }
     });
 
-    // Writer: kumpulkan, flush begitu satu bucket detik selesai tiba (atau paling lambat 1 detik).
+    // Writer: flush begitu bucket detik terbaru lengkap (n_feed baris),
+    // atau antrean diam kSettleMs, atau paling lambat 1 detik.
     std::vector<Tick> batch;
     batch.reserve(n_feed * 2 + 16);
     auto last = std::chrono::steady_clock::now();      // flush terakhir
     auto last_got = last;                              // tick terakhir diterima
     uint64_t total = 0;
+    int64_t cur_ts = 0;      // ts bucket yang sedang diterima
+    size_t cur_cnt = 0;      // jumlah baris bucket itu yang sudah diterima
     // Mulai dari ts terakhir di DB, jadi downtime saat restart juga tercatat sebagai gap.
     int64_t last_ts = store.max_ts();
     Tick t;
     while (!g_stop.load() || !batch.empty()) {
       bool got = false;
-      while (q.pop(t)) { batch.push_back(t); got = true; }
+      while (q.pop(t)) {
+        batch.push_back(t);
+        got = true;
+        if (t.ts != cur_ts) { cur_ts = t.ts; cur_cnt = 0; }
+        ++cur_cnt;
+      }
       auto now = std::chrono::steady_clock::now();
       if (got) last_got = now;
       bool stopping = g_stop.load();
-      // antrean sudah diam kSettleMs setelah bucket tiba
+      bool complete = !batch.empty() && cur_cnt >= n_feed;
       bool settled = !batch.empty() && !got &&
                      now - last_got >= std::chrono::milliseconds(kSettleMs);
-      if (!batch.empty() && (stopping || settled || now - last >= std::chrono::seconds(1))) {
+      if (!batch.empty() &&
+          (stopping || complete || settled || now - last >= std::chrono::seconds(1))) {
         // Deteksi detik yang terlewat. Feed mengisi batch urut naik menurut ts.
         std::vector<std::pair<int64_t, int64_t>> gaps;  // [from,to] inklusif
         for (const auto& x : batch) {
@@ -135,7 +147,7 @@ int main(int argc, char** argv) {
           }
         }
 
-        if (live) live->publish(batch.data(), batch.size());  // live: siarkan dulu, baru arsip
+        if (live) live->publish(batch.data(), batch.size());  // siarkan dulu, baru arsip
 
         auto t0 = std::chrono::steady_clock::now();
         store.insert_batch(batch.data(), batch.size());
@@ -156,7 +168,7 @@ int main(int argc, char** argv) {
         batch.clear();
         last = now;
       }
-      if (!got) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      if (!got) std::this_thread::sleep_for(std::chrono::microseconds(kIdleUs));
       if (stopping && batch.empty()) break;
     }
     feed_th.join();
