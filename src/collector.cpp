@@ -20,6 +20,8 @@
 #include "hot_store.hpp"
 
 static constexpr int64_t NS_SEC = 1'000'000'000LL;
+// flush selaras bucket: flush begitu antrean diam selama ini setelah bucket tiba
+static constexpr int kSettleMs = 10;
 
 static std::atomic<bool> g_stop{false};
 static void on_sig(int) { g_stop = true; }
@@ -85,10 +87,11 @@ int main(int argc, char** argv) {
       }
     });
 
-    // Writer: kumpulkan, flush tiap ~1 detik sebagai 1 transaksi.
+    // Writer: kumpulkan, flush begitu satu bucket detik selesai tiba (atau paling lambat 1 detik).
     std::vector<Tick> batch;
     batch.reserve(n_feed * 2 + 16);
-    auto last = std::chrono::steady_clock::now();
+    auto last = std::chrono::steady_clock::now();      // flush terakhir
+    auto last_got = last;                              // flush selaras bucket: tick terakhir diterima
     uint64_t total = 0;
     // Mulai dari ts terakhir di DB, jadi downtime saat restart juga tercatat sebagai gap.
     int64_t last_ts = store.max_ts();
@@ -97,8 +100,12 @@ int main(int argc, char** argv) {
       bool got = false;
       while (q.pop(t)) { batch.push_back(t); got = true; }
       auto now = std::chrono::steady_clock::now();
+      if (got) last_got = now;                         // flush selaras bucket
       bool stopping = g_stop.load();
-      if (!batch.empty() && (stopping || now - last >= std::chrono::seconds(1))) {
+      // flush selaras bucket: antrean sudah diam kSettleMs setelah bucket tiba
+      bool settled = !batch.empty() && !got &&
+                     now - last_got >= std::chrono::milliseconds(kSettleMs);
+      if (!batch.empty() && (stopping || settled || now - last >= std::chrono::seconds(1))) {
         // Deteksi detik yang terlewat. Feed mengisi batch urut naik menurut ts.
         std::vector<std::pair<int64_t, int64_t>> gaps;  // [from,to] inklusif
         for (const auto& x : batch) {
