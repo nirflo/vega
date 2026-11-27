@@ -1,0 +1,7 @@
+ Container vega-collector-run-304cfb1691e1 Creating 
+ Container vega-collector-run-304cfb1691e1 Created 
+soak_check: warm-up 3 menit, ukur 30 menit
+soak window_sec=1800 seen_sec=1800 missing_sec=0
+soak rows_per_sec min=1380 avg=1380 max=1380 below_threshold=0 (threshold 1297, simbol=1380)
+soak gaps=0
+soak result=PASS

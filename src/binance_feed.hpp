@@ -23,6 +23,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #include "feed.hpp"
@@ -76,7 +77,7 @@ inline void nap_ms(int ms, const std::atomic<bool>& stop) {
 }
 
 // ---------------------------------------------------------------- angka
-// mantissa * 10^exp  ->  int64 skala 1e-8. false jika null/overflow.
+// mantissa * 10^exp  ->  int64 skala 1e-8. false jika null/overflow (dipakai untuk harga).
 inline bool to_fixed_1e8(int64_t m, int exp, int64_t& out) {
   if (m == INT64_MIN) return false;  // SBE null
   int e = exp + 8;
@@ -90,6 +91,33 @@ inline bool to_fixed_1e8(int64_t m, int exp, int64_t& out) {
   }
   if (v > INT64_MAX || v < INT64_MIN) return false;
   out = (int64_t)v;
+  return true;
+}
+
+// Sama, untuk quantity: nilai yang melebihi batas dijepit ke INT64_MAX (sat = true).
+// false hanya untuk null atau negatif.
+inline bool to_fixed_1e8_sat(int64_t m, int exp, int64_t& out, bool& sat) {
+  if (m == INT64_MIN || m < 0) return false;
+  int e = exp + 8;
+  __int128 v = m;
+  if (e >= 0) {
+    if (e > 18) {
+      if (m == 0) { out = 0; return true; }
+      out = INT64_MAX;
+      sat = true;
+      return true;
+    }
+    for (int i = 0; i < e; ++i) v *= 10;
+  } else {
+    if (-e > 18) v = 0;
+    else for (int i = 0; i < -e; ++i) v /= 10;
+  }
+  if (v > INT64_MAX) {
+    out = INT64_MAX;
+    sat = true;
+  } else {
+    out = (int64_t)v;
+  }
   return true;
 }
 
@@ -123,9 +151,12 @@ inline bool parse_decimal_1e8(std::string_view s, int64_t& out) {
 //   bidPx i64 @18, bidQty i64 @26, askPx i64 @34, askQty i64 @42; lalu symbol: u8 len + bytes.
 struct Bbo {
   int64_t ev_us = 0, bid_px = 0, ask_px = 0, bid_qty = 0, ask_qty = 0;
+  int pe = 0, qe = 0;                                      // eksponen harga dan qty
+  int64_t raw_bp = 0, raw_bq = 0, raw_ap = 0, raw_aq = 0;  // mantissa mentah, untuk diagnosis
+  bool qty_sat = false;                                    // qty dijepit ke INT64_MAX
   std::string_view sym;
 };
-enum class Dec { Ok, Unknown, Bad, Overflow };
+enum class Dec { Ok, Unknown, Bad, Overflow };  // Overflow = harga melebihi int64 (update dibuang)
 
 inline Dec decode_bbo(const uint8_t* p, size_t n, Bbo& o) {
   if (n < 8) return Dec::Bad;
@@ -136,20 +167,25 @@ inline Dec decode_bbo(const uint8_t* p, size_t n, Bbo& o) {
   if (tmpl != kTemplateBestBidAsk || schema != kSchemaId) return Dec::Unknown;
   if (block < 50 || n < 8 + (size_t)block + 1) return Dec::Bad;
   const uint8_t* b = p + 8;
-  int64_t bp, bq, ap, aq;
   std::memcpy(&o.ev_us, b, 8);
-  int pe = (int8_t)b[16], qe = (int8_t)b[17];
-  std::memcpy(&bp, b + 18, 8);
-  std::memcpy(&bq, b + 26, 8);
-  std::memcpy(&ap, b + 34, 8);
-  std::memcpy(&aq, b + 42, 8);
+  o.pe = (int8_t)b[16];
+  o.qe = (int8_t)b[17];
+  std::memcpy(&o.raw_bp, b + 18, 8);
+  std::memcpy(&o.raw_bq, b + 26, 8);
+  std::memcpy(&o.raw_ap, b + 34, 8);
+  std::memcpy(&o.raw_aq, b + 42, 8);
   size_t so = 8 + (size_t)block;
   size_t len = p[so];
   if (n < so + 1 + len) return Dec::Bad;
-  o.sym = std::string_view((const char*)p + so + 1, len);
-  if (!to_fixed_1e8(bp, pe, o.bid_px) || !to_fixed_1e8(ap, pe, o.ask_px) ||
-      !to_fixed_1e8(bq, qe, o.bid_qty) || !to_fixed_1e8(aq, qe, o.ask_qty))
+  o.sym = std::string_view((const char*)p + so + 1, len);  // sudah terisi sebelum konversi angka
+
+  if (!to_fixed_1e8(o.raw_bp, o.pe, o.bid_px) || !to_fixed_1e8(o.raw_ap, o.pe, o.ask_px))
     return Dec::Overflow;
+  bool sat = false;
+  if (!to_fixed_1e8_sat(o.raw_bq, o.qe, o.bid_qty, sat) ||
+      !to_fixed_1e8_sat(o.raw_aq, o.qe, o.ask_qty, sat))
+    return Dec::Bad;
+  o.qty_sat = sat;
   return Dec::Ok;
 }
 
@@ -241,8 +277,8 @@ inline std::vector<std::pair<std::string, Quote>> fetch_book_tickers(const std::
 class SbeConnection {
  public:
   struct Stats {
-    uint64_t msgs = 0, bad = 0, unknown = 0, overflow = 0, reconnects = 0;
-    size_t nsyms = 0, lag_n = 0;
+    uint64_t msgs = 0, bad = 0, unknown = 0, overflow = 0, clamp = 0, reconnects = 0;
+    size_t nsyms = 0, lag_n = 0, ovf_syms = 0;
     bool up = false;
     double lag_med_ms = 0, lag_p99_ms = 0;
   };
@@ -306,6 +342,7 @@ class SbeConnection {
       lag_.reserve(16384);
     }
     s.msgs = msgs_; s.bad = bad_; s.unknown = unknown_; s.overflow = overflow_;
+    s.clamp = clamp_; s.ovf_syms = ovf_syms_;
     s.reconnects = reconnects_; s.nsyms = names_.size(); s.up = connected_;
     s.lag_n = lag.size();
     if (!lag.empty()) {
@@ -432,14 +469,28 @@ class SbeConnection {
     }
   }
 
+  // Dicatat SEKALI per simbol (per koneksi). Pemanggilan berikutnya untuk simbol yang sama diam.
+  // Hanya dipanggil dari thread koneksi, jadi ovf_seen_ tidak perlu kunci.
+  void note_overflow(const Bbo& b, bool clamped) {
+    if (!ovf_seen_.insert(std::string(b.sym)).second) return;
+    ++ovf_syms_;
+    fprintf(stderr,
+            "[sbe] conn%d: %s: %.*s (price_exp=%d qty_exp=%d bidPx=%lld askPx=%lld bidQty=%lld askQty=%lld) "
+            "-- dicatat sekali\n",
+            id_, clamped ? "qty dijepit ke int64 maks" : "harga melebihi int64, update dibuang",
+            (int)b.sym.size(), b.sym.data(), b.pe, b.qe, (long long)b.raw_bp, (long long)b.raw_ap,
+            (long long)b.raw_bq, (long long)b.raw_aq);
+  }
+
   void on_binary(const uint8_t* p, size_t n) {
     Bbo b;
     switch (decode_bbo(p, n, b)) {
       case Dec::Ok: break;
       case Dec::Unknown: ++unknown_; return;
       case Dec::Bad: ++bad_; return;
-      case Dec::Overflow: ++overflow_; return;
+      case Dec::Overflow: ++overflow_; note_overflow(b, false); return;
     }
+    if (b.qty_sat) { ++clamp_; note_overflow(b, true); }
     uint64_t m = ++msgs_;
     int64_t lag = wall_us() - b.ev_us;
     std::lock_guard<std::mutex> lk(mu_);
@@ -472,13 +523,15 @@ class SbeConnection {
   std::unordered_map<std::string_view, size_t> index_;
   std::mutex mu_;                      // quotes_ + lag_
   std::vector<int64_t> lag_;           // mikrodetik, sampel tiap 4 pesan
+  std::unordered_set<std::string> ovf_seen_;  // simbol yang sudah dicatat meluap (thread koneksi saja)
   std::mutex fd_mu_;
   int fd_ = -1;
   std::thread th_;
   std::atomic<bool> stop_{false};
   std::atomic<bool> connected_{false};
   std::atomic<int64_t> last_rx_{0};
-  std::atomic<uint64_t> msgs_{0}, bad_{0}, unknown_{0}, overflow_{0}, reconnects_{0};
+  std::atomic<uint64_t> msgs_{0}, bad_{0}, unknown_{0}, overflow_{0}, clamp_{0}, reconnects_{0};
+  std::atomic<size_t> ovf_syms_{0};
 };
 
 // ---------------------------------------------------------------- feed
@@ -579,10 +632,11 @@ class BinanceSbeFeed : public Feed {
       prev[i] = s.msgs;
       fprintf(stderr,
               "[sbe] conn%zu %s syms=%zu msg/s=%.0f lag_med=%.0fms lag_p99=%.0fms (n=%zu) "
-              "bad=%llu unk=%llu ovf=%llu reconnect=%llu\n",
+              "bad=%llu unk=%llu ovf=%llu clamp=%llu ovf_syms=%zu reconnect=%llu\n",
               i, s.up ? "UP" : "DOWN", s.nsyms, rate, s.lag_med_ms, s.lag_p99_ms, s.lag_n,
               (unsigned long long)s.bad, (unsigned long long)s.unknown,
-              (unsigned long long)s.overflow, (unsigned long long)s.reconnects);
+              (unsigned long long)s.overflow, (unsigned long long)s.clamp, s.ovf_syms,
+              (unsigned long long)s.reconnects);
       if (s.lag_n > 20 && (s.lag_med_ms > 500 || s.lag_med_ms < -500))
         fprintf(stderr, "[sbe] WARN conn%zu: lag median %.0f ms -> cek jam sistem (chrony/w32tm)\n",
                 i, s.lag_med_ms);
