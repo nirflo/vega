@@ -55,13 +55,30 @@ CLK_JUMP="$(awk -v a="$CLK0" -v b="$CLK1" 'BEGIN{ printf "%.3f\n", b - a }')"
 CLK_BAD="$(awk -v j="$CLK_JUMP" 'BEGIN{ if (j > 0.2 || j < -0.2) print 1; else print 0 }')"
 
 # 3. log collector pada jendela yang sama
-docker compose logs --no-log-prefix --since "$START" --until "$END" collector > "$TMP/collector.log" 2>&1 || true
+docker compose logs -t --no-log-prefix --since "$START" --until "$END" collector > "$TMP/collector_t.log" 2>&1 || true
+cut -d' ' -f2- "$TMP/collector_t.log" > "$TMP/collector.log"
 grep -o 'in [0-9.]* ms' "$TMP/collector.log" | awk '{print $2}' | stats > "$TMP/flush.txt"
 grep -o 'lag_med=-\{0,1\}[0-9.]*' "$TMP/collector.log" | cut -d= -f2 | stats > "$TMP/lagmed.txt"
 grep -o 'lag_p99=-\{0,1\}[0-9.]*' "$TMP/collector.log" | cut -d= -f2 | stats > "$TMP/lagp99.txt"
 EVENTS="$(grep -cE '^GAP|\] conn[0-9]+ DOWN|WARN' "$TMP/collector.log" || true)"
 RECONN="$(grep -o 'reconnect=[0-9]*' "$TMP/collector.log" | cut -d= -f2 | sort -n | tail -n 1)"
 BACKLOG="$(grep -c 'WARN db backlog' "$TMP/collector.log" || true)"
+
+# bucket yang terpecah atau lambat, dari live_reader (jam UTC), dicocokkan ke log collector
+grep '^live event' "$TMP/live.txt" > "$TMP/events.txt" || true
+NEV="$(wc -l < "$TMP/events.txt" | tr -d ' ')"
+: > "$TMP/around.txt"
+head -n 6 "$TMP/events.txt" | while read -r line; do
+  EP="$(echo "$line" | sed -n 's/.*bucket=\([0-9]*\).*/\1/p')"
+  [ -n "$EP" ] || continue
+  FROM="$(date -u -d "@$((EP - 1))" +%H:%M:%S)"
+  TO="$(date -u -d "@$((EP + 2))" +%H:%M:%S)"
+  {
+    echo "  $line"
+    awk -v a="$FROM" -v b="$TO" 'substr($1,12,8) >= a && substr($1,12,8) <= b { print "    " $0 }' \
+      "$TMP/collector_t.log" | cut -c1-120 | head -n 14
+  } >> "$TMP/around.txt"
+done
 
 # 4. jam dan RTT (alat terpisah)
 if [ -f tools/clock_probe.py ]; then
@@ -95,7 +112,7 @@ fi
   echo "    lag_p99  $(cat "$TMP/lagp99.txt")"
   echo
   echo "[C] label bucket -> tiba di model via TCP, ms"
-  grep '^live' "$TMP/live.txt" || cat "$TMP/live.txt"
+  grep '^live' "$TMP/live.txt" | grep -v '^live event' || cat "$TMP/live.txt"
   echo
   echo "[D] label bucket -> terlihat di SQLite, ms"
   grep '^lat' "$TMP/sqlite.txt" || cat "$TMP/sqlite.txt"
@@ -103,12 +120,16 @@ fi
   echo "[E] flush batch ke SQLite, ms"
   echo "    $(cat "$TMP/flush.txt")"
   echo
+  echo "[F] bucket terpecah atau lambat: $NEV (enam pertama beserta log collector di sekitarnya, jam UTC)"
+  if [ "$NEV" -gt 0 ]; then cat "$TMP/around.txt"; else echo "  tidak ada"; fi
+  echo
   echo "kejadian (GAP/DOWN/WARN): $EVENTS   reconnect tertinggi: ${RECONN:-0}   peringatan db backlog: $BACKLOG"
   echo
   echo "Cara baca:"
   echo "  C - sample-ms (post_sample_ms) = biaya antre + siaran di collector; target hanya beberapa ms."
   echo "  D - C = berapa lama model mendahului SQLite."
   echo "  Bila max di C ikut flush max di E, penyebabnya disk; bila tidak, penyebabnya dari hulu atau jam."
+  echo "  F - lihat apakah kejadian jatuh bersamaan dengan baris [sbe] (laporan tiap 10 detik) atau flush lambat."
 } | tee "$OUT"
 echo "tersimpan: $OUT"
 [ "$CLK_BAD" = "0" ] || exit 3

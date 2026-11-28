@@ -1,6 +1,6 @@
 // live_reader: alat ukur siaran Vega (terpisah dari collector).
 // Pakai: ./build/live_reader [--host 127.0.0.1] [--port 9500] [--symbol BTCUSDT]
-//                            [--count 30] [--sample-ms 60] [--quiet]
+//                            [--count 30] [--sample-ms 60] [--slow-ms 50] [--quiet]
 //
 // Satu bucket = satu detik, berisi satu baris per simbol. Collector boleh mengirim satu bucket
 // dalam beberapa frame (mis. saat ada hambatan sesaat), jadi alat ini menggabungkan frame per bucket.
@@ -11,6 +11,8 @@
 //   post_sample_ms       : bucket_complete_ms - sample-ms (antre, flush, siaran TCP di collector)
 //   buckets split        : bucket yang tiba dalam lebih dari satu frame
 //   buckets incomplete   : bucket yang diganti bucket berikutnya sebelum barisnya lengkap
+//   live event ...       : satu baris per bucket yang terpecah atau lambat (> --slow-ms setelah sampel);
+//                          dicetak juga pada --quiet, dengan jam UTC untuk dicocokkan ke log collector
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -23,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <string>
 #include <vector>
 #include "types.hpp"
@@ -65,14 +68,26 @@ struct BucketState {
   int64_t ts = 0;         // label bucket (ns)
   size_t rows = 0;
   size_t frames = 0;
+  size_t first_rows = 0;  // baris di frame pertama
+  double first_ms = 0;    // waktu tiba frame pertama
   bool done = false;      // sudah lengkap dan dicatat
-  void reset(int64_t t) { ts = t; rows = 0; frames = 0; done = false; }
+  void reset(int64_t t) { ts = t; rows = 0; frames = 0; first_rows = 0; first_ms = 0; done = false; }
 };
+
+static void print_event(const BucketState& b, const char* kind, double complete_ms) {
+  time_t sec = (time_t)(b.ts / 1000000000LL);
+  struct tm tmv;
+  gmtime_r(&sec, &tmv);
+  char hms[16];
+  strftime(hms, sizeof hms, "%H:%M:%S", &tmv);
+  printf("live event kind=%s bucket=%lld utc=%s frames=%zu first_rows=%zu first_ms=%.1f complete_ms=%.1f\n",
+         kind, (long long)sec, hms, b.frames, b.first_rows, b.first_ms, complete_ms);
+}
 
 int main(int argc, char** argv) {
   std::string host = "127.0.0.1", symbol = "BTCUSDT";
   int port = 9500, count = 30;
-  double sample_ms = 60.0;
+  double sample_ms = 60.0, slow_ms = 50.0;
   bool quiet = false;
   for (int i = 1; i < argc; ++i) {
     if (!strcmp(argv[i], "--host") && i + 1 < argc) host = argv[++i];
@@ -80,6 +95,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--symbol") && i + 1 < argc) symbol = argv[++i];
     else if (!strcmp(argv[i], "--count") && i + 1 < argc) count = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--sample-ms") && i + 1 < argc) sample_ms = atof(argv[++i]);
+    else if (!strcmp(argv[i], "--slow-ms") && i + 1 < argc) slow_ms = atof(argv[++i]);
     else if (!strcmp(argv[i], "--quiet")) quiet = true;
   }
 
@@ -107,7 +123,11 @@ int main(int argc, char** argv) {
   std::vector<char> payload;
 
   auto close_bucket = [&]() {  // dipanggil saat bucket diganti
-    if (cur.ts != 0 && !cur.done) { ++incomplete; totals.push_back(cur.rows); }
+    if (cur.ts != 0 && !cur.done) {
+      ++incomplete;
+      totals.push_back(cur.rows);
+      print_event(cur, "incomplete", 0.0);
+    }
   };
 
   while (done_count < count) {
@@ -152,7 +172,11 @@ int main(int argc, char** argv) {
       ++cur.frames;
       cur.rows += n;
       double ms = (double)(now - ts) / 1e6;
-      if (cur.frames == 1) first_ms.push_back(ms);
+      if (cur.frames == 1) {
+        first_ms.push_back(ms);
+        cur.first_rows = n;
+        cur.first_ms = ms;
+      }
 
       if (!quiet) {
         printf("bucket=%lld frame=%zu baris=%zu total=%zu tiba=%.1f ms",
@@ -169,6 +193,8 @@ int main(int argc, char** argv) {
         post_ms.push_back(ms - sample_ms);
         totals.push_back(cur.rows);
         if (cur.frames > 1) ++split;
+        if (cur.frames > 1 || ms - sample_ms > slow_ms)
+          print_event(cur, cur.frames > 1 ? "split" : "slow", ms);
         int64_t b = ts / 1000000000LL;
         if (prev_done_bucket && b > prev_done_bucket + 1) missing += (size_t)(b - prev_done_bucket - 1);
         prev_done_bucket = b;
