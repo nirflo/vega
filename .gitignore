@@ -52,8 +52,10 @@ massif.out.*
 
 # ---------- Laporan latency dan soak ----------
 /latency_*.txt
+/loop_*.txt
 /soak_*.txt
 /soak_*.txt.raw
+
 
 # ---------- Python (tools/) ----------
 __pycache__/

@@ -21,6 +21,7 @@ add_executable(soak_check src/soak_check.cpp)
 target_link_libraries(soak_check SQLite::SQLite3 Threads::Threads)
 add_executable(lat_probe src/lat_probe.cpp)
 add_executable(live_reader src/live_reader.cpp)
+add_executable(loop_probe src/loop_probe.cpp)
 target_link_libraries(lat_probe SQLite::SQLite3 Threads::Threads)
 
 # Exporter butuh DuckDB (libduckdb + duckdb.hpp).
