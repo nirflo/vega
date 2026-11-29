@@ -52,6 +52,7 @@ massif.out.*
 
 # ---------- Laporan latency dan soak ----------
 /latency_*.txt
+/reader_*.txt
 /loop_*.txt
 /soak_*.txt
 /soak_*.txt.raw

@@ -5,6 +5,7 @@
 # Pemakaian: tools/soak.sh [menit_ukur=30] [menit_warmup=3]
 set -uo pipefail
 cd "$(dirname "$0")/.."
+sh tools/preflight.sh || exit 1
 
 MIN=${1:-30}
 WARM=${2:-3}

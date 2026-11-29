@@ -4,13 +4,20 @@
 # (docker compose up -d collector) dengan --live-port 9500. Tidak menghapus data apa pun.
 #
 # Variabel lingkungan:
-#   SAMPLE_MS  nilai kSampleDelayNs dalam ms (default 60); samakan dengan binance_feed.hpp.
+#   SAMPLE_MS    nilai kSampleDelayNs dalam ms (default 60); samakan dengan binance_feed.hpp.
+#   WITH_SQLITE  1 = ukur juga "bucket terlihat di SQLite" dengan lat_probe (default 0).
+#                lat_probe memantau DB tiap 10 ms dan terbukti memicu stall sistem ~1 detik, jadi
+#                jalankan terpisah dari pengukuran jalur model.
+#   WITH_LOOP    1 = jalankan loop_probe sebagai kontrol stall sistem (default 1).
 #
 # Kode keluar: 0 = pengukuran valid, 3 = jam sistem melompat saat pengukuran (hasil tidak valid).
 set -eu
 SEC="${1:-120}"
 SAMPLE_MS="${SAMPLE_MS:-60}"
+WITH_SQLITE="${WITH_SQLITE:-0}"
+WITH_LOOP="${WITH_LOOP:-1}"
 cd "$(dirname "$0")/.."
+sh tools/preflight.sh || exit 3
 OUT="latency_$(date +%Y%m%d_%H%M).txt"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -36,19 +43,32 @@ BIN_EPOCH="$(stat -c %Y build/collector 2>/dev/null || echo 0)"
 STALE=0
 [ "$CSTART_EPOCH" -gt 0 ] && [ "$BIN_EPOCH" -gt "$CSTART_EPOCH" ] && STALE=1
 
-echo "ukur selama ${SEC} detik, sample-ms=${SAMPLE_MS} (SQLite dan siaran TCP diukur bersamaan)"
+echo "ukur selama ${SEC} detik, sample-ms=${SAMPLE_MS}, sqlite=${WITH_SQLITE}, kontrol loopback=${WITH_LOOP}"
 CLK0="$(clock_delta)"
 START="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
-# 1. bucket -> terlihat di SQLite (proses terpisah, read-only)
-docker compose run --rm --no-deps -T --entrypoint /app/lat_probe collector \
-  --db /data/hot.db --seconds "$SEC" > "$TMP/sqlite.txt" 2>&1 &
-SQL_PID=$!
+# 1. bucket -> terlihat di SQLite (proses terpisah, read-only); opsional
+SQL_PID=""
+if [ "$WITH_SQLITE" = "1" ]; then
+  docker compose run --rm --no-deps -T --entrypoint /app/lat_probe collector \
+    --db /data/hot.db --seconds "$SEC" < /dev/null > "$TMP/sqlite.txt" 2>&1 &
+  SQL_PID=$!
+else
+  echo "dilewati (lat_probe memicu stall sistem; aktifkan dengan WITH_SQLITE=1 pada run terpisah)" > "$TMP/sqlite.txt"
+fi
 
-# 2. bucket -> tiba di model lewat TCP
+# 2. bucket -> tiba di model lewat TCP, dengan kontrol loopback tanpa collector
 sleep 3
+LOOP_PID=""
+if [ "$WITH_LOOP" = "1" ]; then
+  ./build/loop_probe --self --port 9650 --seconds $((SEC - 6)) > "$TMP/loop.txt" 2>&1 &
+  LOOP_PID=$!
+else
+  echo "dilewati" > "$TMP/loop.txt"
+fi
 ./build/live_reader --quiet --count $((SEC - 6)) --sample-ms "$SAMPLE_MS" > "$TMP/live.txt" 2>&1 || true
-wait "$SQL_PID" || true
+[ -z "$SQL_PID" ] || wait "$SQL_PID" || true
+[ -z "$LOOP_PID" ] || wait "$LOOP_PID" || true
 END="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 CLK1="$(clock_delta)"
 CLK_JUMP="$(awk -v a="$CLK0" -v b="$CLK1" 'BEGIN{ printf "%.3f\n", b - a }')"
@@ -123,12 +143,17 @@ fi
   echo "[F] bucket terpecah atau lambat: $NEV (enam pertama beserta log collector di sekitarnya, jam UTC)"
   if [ "$NEV" -gt 0 ]; then cat "$TMP/around.txt"; else echo "  tidak ada"; fi
   echo
+  echo "[G] kontrol loopback tanpa collector (loop_probe): stall sistem bila ada kejadian > 50 ms"
+  grep '^loop' "$TMP/loop.txt" | head -n 10 || cat "$TMP/loop.txt"
+  [ "$WITH_LOOP" = "1" ] || cat "$TMP/loop.txt"
+  echo
   echo "kejadian (GAP/DOWN/WARN): $EVENTS   reconnect tertinggi: ${RECONN:-0}   peringatan db backlog: $BACKLOG"
   echo
   echo "Cara baca:"
   echo "  C - sample-ms (post_sample_ms) = biaya antre + siaran di collector; target hanya beberapa ms."
   echo "  D - C = berapa lama model mendahului SQLite."
   echo "  Bila max di C ikut flush max di E, penyebabnya disk; bila tidak, penyebabnya dari hulu atau jam."
+  echo "  G - kejadian loop pada detik yang sama dengan [F] berarti stall berasal dari sistem, bukan collector."
   echo "  F - lihat apakah kejadian jatuh bersamaan dengan baris [sbe] (laporan tiap 10 detik) atau flush lambat."
 } | tee "$OUT"
 echo "tersimpan: $OUT"
