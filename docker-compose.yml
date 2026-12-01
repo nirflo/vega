@@ -31,7 +31,7 @@ services:
 
   exporter:
     <<: *common
-    command: /app/exporter --db /data/hot.db --out /data/parquet --loop-sec 300
+    command: /app/exporter --db /data/hot.db --out /data/parquet --loop-sec 300 --keep-days 7
 
   # ---------------------------------------------------------------- Bybit (JSON)
   collector-bybit:
@@ -42,7 +42,7 @@ services:
   exporter-bybit:
     <<: *common
     profiles: ["bybit"]
-    command: /app/exporter --db /data/bybit.db --out /data/bybit_parquet --loop-sec 300
+    command: /app/exporter --db /data/bybit.db --out /data/bybit_parquet --loop-sec 300 --keep-days 7
 
   # ---------------------------------------------------------------- OKX (JSON)
   collector-okx:
@@ -53,7 +53,7 @@ services:
   exporter-okx:
     <<: *common
     profiles: ["okx"]
-    command: /app/exporter --db /data/okx.db --out /data/okx_parquet --loop-sec 300
+    command: /app/exporter --db /data/okx.db --out /data/okx_parquet --loop-sec 300 --keep-days 7
 
   # ---------------------------------------------------------------- Bitget (SBE)
   collector-bitget:
@@ -64,7 +64,7 @@ services:
   exporter-bitget:
     <<: *common
     profiles: ["bitget"]
-    command: /app/exporter --db /data/bitget.db --out /data/bitget_parquet --loop-sec 300
+    command: /app/exporter --db /data/bitget.db --out /data/bitget_parquet --loop-sec 300 --keep-days 7
 
   # ---------------------------------------------------------------- alat bantu
   query:

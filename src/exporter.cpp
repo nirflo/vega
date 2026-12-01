@@ -5,6 +5,13 @@
 //  2. set watermark = h1  (transaksi kecil; view langsung ignore hot < wm)
 //  3. hapus baris hot < wm per potongan 60 detik
 //  Crash sebelum (2): jam diexport ulang. Crash di (3): sisa dibersihkan siklus berikut.
+//  4. retensi (opsional): hapus partisi Parquet date=YYYY-MM-DD yang lebih tua dari --keep-days.
+//
+//   --db PATH         hot DB SQLite (default hot.db)
+//   --out DIR         direktori Parquet (default data)
+//   --grace-sec N     toleransi data telat sebelum jam dianggap penuh (default 120)
+//   --loop-sec N      0 = sekali jalan; >0 = ulangi tiap N detik
+//   --keep-days N     simpan N tanggal UTC terakhir (termasuk hari ini); 0 = tanpa penghapusan (default)
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -21,6 +28,31 @@ static int64_t now_ns() {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
              std::chrono::system_clock::now().time_since_epoch()).count();
 }
+
+// --- prune begin
+// Hapus partisi tanggal yang lebih tua dari keep_days (UTC, hari ini dihitung). Hanya menyentuh
+// direktori bernama persis date=YYYY-MM-DD langsung di bawah `out`; yang lain dibiarkan.
+static void prune_old(const std::string& out, int keep_days, int64_t now) {
+  if (keep_days <= 0 || !fs::is_directory(out)) return;
+  time_t cut_sec = (time_t)(now / 1'000'000'000LL) - (time_t)(keep_days - 1) * 86400;
+  struct tm tm{};
+  gmtime_r(&cut_sec, &tm);
+  char cut[32];
+  snprintf(cut, sizeof cut, "date=%04d-%02d-%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+  for (const auto& e : fs::directory_iterator(out)) {
+    if (!e.is_directory()) continue;
+    const std::string n = e.path().filename().string();
+    bool ok = n.size() == 15 && n.compare(0, 5, "date=") == 0 && n[9] == '-' && n[12] == '-';
+    for (size_t i = 5; ok && i < n.size(); ++i)
+      if (i != 9 && i != 12 && (n[i] < '0' || n[i] > '9')) ok = false;
+    if (!ok || n >= cut) continue;
+    std::error_code ec;
+    auto removed = fs::remove_all(e.path(), ec);
+    if (ec) fprintf(stderr, "retensi: gagal menghapus %s: %s\n", n.c_str(), ec.message().c_str());
+    else fprintf(stderr, "retensi: dihapus %s (%ju berkas/direktori)\n", n.c_str(), (uintmax_t)removed);
+  }
+}
+// --- prune end
 
 static void export_hour(duckdb::Connection& con, const std::string& db,
                         const std::string& out, int64_t h0) {
@@ -52,12 +84,13 @@ static void export_hour(duckdb::Connection& con, const std::string& db,
 
 int main(int argc, char** argv) {
   std::string db = "hot.db", out = "data";
-  int grace = 120, loop = 0;  // grace: toleransi data telat (detik); loop 0 = sekali jalan
+  int grace = 120, loop = 0, keep_days = 0;  // grace: toleransi data telat (detik); loop 0 = sekali jalan
   for (int i = 1; i < argc; ++i) {
     if (!strcmp(argv[i], "--db") && i + 1 < argc) db = argv[++i];
     else if (!strcmp(argv[i], "--out") && i + 1 < argc) out = argv[++i];
     else if (!strcmp(argv[i], "--grace-sec") && i + 1 < argc) grace = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--loop-sec") && i + 1 < argc) loop = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--keep-days") && i + 1 < argc) keep_days = atoi(argv[++i]);
   }
   try {
     duckdb::DuckDB ddb(nullptr);
@@ -81,6 +114,7 @@ int main(int argc, char** argv) {
           hot.delete_range(h0, h0 + NS_HOUR);
         }
       }
+      prune_old(out, keep_days, now_ns());
       if (loop > 0) std::this_thread::sleep_for(std::chrono::seconds(loop));
     } while (loop > 0);
   } catch (const std::exception& e) {
