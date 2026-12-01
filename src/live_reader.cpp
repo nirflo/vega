@@ -1,6 +1,8 @@
 // live_reader: alat ukur siaran Vega (terpisah dari collector).
 // Pakai: ./build/live_reader [--host 127.0.0.1] [--port 9500] [--symbol BTCUSDT]
-//                            [--count 30] [--sample-ms 60] [--slow-ms 50] [--quiet]
+//                            [--count 30] [--sample-ms 60] [--slow-ms 50] [--max-sec 0] [--quiet]
+//   --max-sec N : berhenti setelah N detik walau --count belum tercapai (0 = tanpa batas). Berguna untuk
+//                 bursa yang bucket-nya tidak pernah lengkap (mis. satu koneksi mati), supaya alat tidak menggantung.
 //
 // Satu bucket = satu detik, berisi satu baris per simbol. Collector boleh mengirim satu bucket
 // dalam beberapa frame (mis. saat ada hambatan sesaat), jadi alat ini menggabungkan frame per bucket.
@@ -14,12 +16,14 @@
 //   live event ...       : satu baris per bucket yang terpecah atau lambat (> --slow-ms setelah sampel);
 //                          dicetak juga pada --quiet, dengan jam UTC untuk dicocokkan ke log collector
 #include <arpa/inet.h>
+#include <sys/time.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -32,20 +36,27 @@
 
 static_assert(sizeof(Tick) == 48, "layout Tick harus 48 byte");
 
-static bool read_exact(int fd, void* buf, size_t n) {
+static int64_t wall_ns() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+// deadline_ns = 0: tanpa batas waktu. Bila ada, socket memakai SO_RCVTIMEO 1 detik dan pembacaan
+// dilanjutkan sampai batas waktu terlampaui.
+static bool read_exact(int fd, void* buf, size_t n, int64_t deadline_ns) {
   auto* p = (char*)buf;
   while (n) {
     ssize_t r = ::recv(fd, p, n, 0);
-    if (r <= 0) return false;
+    if (r == 0) return false;
+    if (r < 0) {
+      bool retry = errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
+      if (retry && (deadline_ns == 0 || wall_ns() < deadline_ns)) continue;
+      return false;
+    }
     p += r;
     n -= (size_t)r;
   }
   return true;
-}
-
-static int64_t wall_ns() {
-  return std::chrono::duration_cast<std::chrono::nanoseconds>(
-             std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
 // Isi array setelah kunci, mis. "names":[ ... ].
@@ -87,7 +98,7 @@ static void print_event(const BucketState& b, const char* kind, double complete_
 int main(int argc, char** argv) {
   std::string host = "127.0.0.1", symbol = "BTCUSDT";
   int port = 9500, count = 30;
-  double sample_ms = 60.0, slow_ms = 50.0;
+  double sample_ms = 60.0, slow_ms = 50.0, max_sec = 0.0;
   bool quiet = false;
   for (int i = 1; i < argc; ++i) {
     if (!strcmp(argv[i], "--host") && i + 1 < argc) host = argv[++i];
@@ -96,6 +107,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--count") && i + 1 < argc) count = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--sample-ms") && i + 1 < argc) sample_ms = atof(argv[++i]);
     else if (!strcmp(argv[i], "--slow-ms") && i + 1 < argc) slow_ms = atof(argv[++i]);
+    else if (!strcmp(argv[i], "--max-sec") && i + 1 < argc) max_sec = atof(argv[++i]);
     else if (!strcmp(argv[i], "--quiet")) quiet = true;
   }
 
@@ -111,6 +123,11 @@ int main(int argc, char** argv) {
   int one = 1;
   setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
   if (!quiet) printf("terhubung ke %s:%d\n", host.c_str(), port);
+  const int64_t deadline = max_sec > 0 ? wall_ns() + (int64_t)(max_sec * 1e9) : 0;
+  if (deadline) {
+    timeval tv{1, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  }
 
   int32_t sid = -1;
   size_t expected = 0;  // jumlah simbol (baris per bucket penuh)
@@ -132,9 +149,15 @@ int main(int argc, char** argv) {
 
   while (done_count < count) {
     uint32_t hdr[2];
-    if (!read_exact(fd, hdr, 8)) { fprintf(stderr, "koneksi ditutup server\n"); break; }
+    if (!read_exact(fd, hdr, 8, deadline)) {
+      fprintf(stderr, deadline && wall_ns() >= deadline ? "batas waktu --max-sec tercapai\n" : "koneksi ditutup server\n");
+      break;
+    }
     payload.resize(hdr[1]);
-    if (!read_exact(fd, payload.data(), hdr[1])) { fprintf(stderr, "koneksi ditutup server\n"); break; }
+    if (!read_exact(fd, payload.data(), hdr[1], deadline)) {
+      fprintf(stderr, deadline && wall_ns() >= deadline ? "batas waktu --max-sec tercapai\n" : "koneksi ditutup server\n");
+      break;
+    }
     int64_t now = wall_ns();
 
     if (hdr[0] == 1) {
