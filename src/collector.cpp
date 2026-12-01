@@ -3,13 +3,16 @@
 // Mendeteksi detik yang terlewat (termasuk downtime saat restart) dan mencatatnya ke tabel gaps.
 // Siaran ke model tidak pernah menunggu SQLite: hambatan disk hanya menambah antrean di thread DB.
 //
-//   --feed sim|binance   (default sim)
-//   --symbols N          sim: jumlah simbol (default 2500); binance: ambil N simbol merata (default: semua)
-//   --conns N            jumlah koneksi WebSocket Binance (default 3)
-//   --rest-host H        default data-api.binance.vision
-//   --sbe-host H         default stream-sbe.binance.com
+//   --feed sim|binance|bybit|okx|bitget   (default sim)
+//   --symbols N          sim: jumlah simbol (default 2500); bursa: ambil N simbol merata (default: semua aktif)
+//   --conns N            jumlah koneksi WebSocket minimum (default 3); ditambah bila simbol melebihi batas per koneksi
+//   --rest-host H        binance: data-api.binance.vision; bursa lain: host REST bawaan bursa
+//   --sbe-host H         binance: stream-sbe.binance.com; bursa lain: host WebSocket bawaan bursa
 //   --live-port P        siaran TCP lokal ke model (127.0.0.1:P); 0 = mati (default)
-//   env BINANCE_API_KEY  wajib untuk --feed binance
+//   env BINANCE_API_KEY  wajib untuk --feed binance (bybit, okx, bitget memakai data publik tanpa kunci)
+//
+// Satu proses collector = satu bursa. Untuk beberapa bursa jalankan beberapa proses, masing-masing
+// dengan --db dan --live-port sendiri.
 #include <boost/json/src.hpp>  // Boost.JSON header-only: cukup di SATU translation unit
 
 #include <condition_variable>
@@ -22,6 +25,7 @@
 #include <mutex>
 #include <utility>
 #include "binance_feed.hpp"
+#include "exch_feed.hpp"
 #include "feed.hpp"
 #include "hot_store.hpp"
 #include "live_server.hpp"
@@ -44,13 +48,14 @@ int main(int argc, char** argv) {
   int n_sym = -1;  // -1 = default per jenis feed
   int live_port = 0;
   vega::BinanceConfig bcfg;
+  vega::ExchOpts xopts;  // host yang diatur eksplisit untuk bursa selain Binance
   for (int i = 1; i < argc; ++i) {
     if (!strcmp(argv[i], "--db") && i + 1 < argc) db_path = argv[++i];
     else if (!strcmp(argv[i], "--symbols") && i + 1 < argc) n_sym = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--feed") && i + 1 < argc) feed_kind = argv[++i];
     else if (!strcmp(argv[i], "--conns") && i + 1 < argc) bcfg.connections = atoi(argv[++i]);
-    else if (!strcmp(argv[i], "--rest-host") && i + 1 < argc) bcfg.rest_host = argv[++i];
-    else if (!strcmp(argv[i], "--sbe-host") && i + 1 < argc) bcfg.sbe_host = argv[++i];
+    else if (!strcmp(argv[i], "--rest-host") && i + 1 < argc) { bcfg.rest_host = argv[++i]; xopts.rest_host = bcfg.rest_host; }
+    else if (!strcmp(argv[i], "--sbe-host") && i + 1 < argc) { bcfg.sbe_host = argv[++i]; xopts.ws_host = bcfg.sbe_host; }
     else if (!strcmp(argv[i], "--live-port") && i + 1 < argc) live_port = atoi(argv[++i]);
   }
   std::signal(SIGINT, on_sig);
@@ -92,8 +97,21 @@ int main(int argc, char** argv) {
       n_feed = names.size();
       symbols_json = make_symbols_json(names, ids);
       feed = std::make_unique<vega::BinanceSbeFeed>(bcfg, names, ids);
+    } else if (auto adapter = vega::make_adapter(feed_kind, xopts)) {
+      // Bursa selain Binance: simbol spot yang sedang aktif diperdagangkan, lengkap dengan quote awal.
+      auto insts = adapter->universe();
+      if (insts.empty()) throw std::runtime_error("universe kosong");
+      if (n_sym > 0 && (size_t)n_sym < insts.size()) insts = vega::pick_evenly_inst(insts, (size_t)n_sym);
+      std::vector<std::string> names;
+      names.reserve(insts.size());
+      for (const auto& x : insts) names.push_back(x.name);
+      auto ids = store.resolve_symbols(names);
+      fprintf(stderr, "universe: %zu symbols (%s)\n", names.size(), adapter->tag());
+      n_feed = names.size();
+      symbols_json = make_symbols_json(names, ids);
+      feed = std::make_unique<vega::ExchFeed>(adapter, insts, ids, bcfg.connections);
     } else {
-      fprintf(stderr, "fatal: --feed harus sim atau binance\n");
+      fprintf(stderr, "fatal: --feed harus sim, binance, bybit, okx, atau bitget\n");
       return 1;
     }
 
