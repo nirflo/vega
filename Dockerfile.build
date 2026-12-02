@@ -1,0 +1,29 @@
+# Toolchain untuk membangun binary Vega. Dipakai oleh tools/build.sh, bukan sebagai layanan.
+# Basis sama dengan image runtime (ubuntu:24.04) supaya glibc, OpenSSL, libstdc++, dan Boost
+# yang dipakai saat build cocok dengan yang ada saat binary dijalankan.
+FROM ubuntu:24.04
+# Versi harus sama dengan DUCKDB_VERSION di Dockerfile runtime.
+ARG DUCKDB_VERSION=1.3.2
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    g++ cmake make ca-certificates curl unzip \
+    libssl-dev libsqlite3-dev libboost-dev \
+    && rm -rf /var/lib/apt/lists/*
+# libduckdb.so dan duckdb.hpp ke path sistem; CMake menemukannya lewat find_library/find_path.
+# Arsitektur (amd64 atau arm64) dideteksi otomatis.
+RUN set -e; \
+    B=https://github.com/duckdb/duckdb/releases/download/v${DUCKDB_VERSION}; \
+    case "$(dpkg --print-architecture)" in \
+      amd64) CANDIDATES="amd64" ;; \
+      arm64) CANDIDATES="arm64 aarch64" ;; \
+      *) echo "arsitektur tidak didukung: $(dpkg --print-architecture)" >&2; exit 1 ;; \
+    esac; \
+    FOUND=""; \
+    for A in $CANDIDATES; do \
+      if curl -fsSL -o /tmp/lib.zip "$B/libduckdb-linux-$A.zip"; then FOUND="$A"; break; fi; \
+    done; \
+    [ -n "$FOUND" ] || { echo "aset libduckdb tidak ditemukan untuk $CANDIDATES" >&2; exit 1; }; \
+    unzip -q /tmp/lib.zip -d /tmp/duck; \
+    cp /tmp/duck/libduckdb.so /usr/local/lib/; \
+    cp /tmp/duck/duckdb.hpp /tmp/duck/duckdb.h /usr/local/include/; \
+    ldconfig; rm -rf /tmp/lib.zip /tmp/duck
+WORKDIR /src
