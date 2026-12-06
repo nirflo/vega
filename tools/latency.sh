@@ -28,10 +28,17 @@ case "$EX" in
   *) echo "EX harus binance, bybit, okx, atau bitget" >&2; exit 1 ;;
 esac
 SAMPLE_MS="${SAMPLE_MS:-60}"
+RUNTIME_IMAGE="${RUNTIME_IMAGE:-vega-runtime}"
 WITH_SQLITE="${WITH_SQLITE:-0}"
 WITH_LOOP="${WITH_LOOP:-1}"
 cd "$(dirname "$0")/.."
 [ -x tools/preflight.sh ] && { ./tools/preflight.sh || exit 3; }
+# live_reader dan loop_probe dijalankan di kontainer runtime (jaringan host), bukan langsung di host:
+# binary dibuat di ubuntu:24.04, sedangkan glibc host bisa lebih lama (mis. Rocky 9).
+hostrun() {
+  docker run --rm --network host --user "$(id -u):$(id -g)" -v "$PWD/build:/app:ro,z" \
+    "$RUNTIME_IMAGE" "$@"
+}
 OUT="latency_${EX}_$(date +%Y%m%d_%H%M).txt"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -76,12 +83,12 @@ fi
 sleep 3
 LOOP_PID=""
 if [ "$WITH_LOOP" = "1" ]; then
-  ./build/loop_probe --self --port 9650 --seconds $((SEC - 6)) > "$TMP/loop.txt" 2>&1 &
+  hostrun /app/loop_probe --self --port 9650 --seconds $((SEC - 6)) < /dev/null > "$TMP/loop.txt" 2>&1 &
   LOOP_PID=$!
 else
   echo "dilewati" > "$TMP/loop.txt"
 fi
-./build/live_reader --quiet --port "$PORT" --count $((SEC - 6)) --max-sec "$SEC" --sample-ms "$SAMPLE_MS" > "$TMP/live.txt" 2>&1 || true
+hostrun /app/live_reader --quiet --port "$PORT" --count $((SEC - 6)) --max-sec "$SEC" --sample-ms "$SAMPLE_MS" < /dev/null > "$TMP/live.txt" 2>&1 || true
 [ -z "$SQL_PID" ] || wait "$SQL_PID" || true
 [ -z "$LOOP_PID" ] || wait "$LOOP_PID" || true
 END="$(date -u +%Y-%m-%dT%H:%M:%SZ)"

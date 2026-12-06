@@ -6,20 +6,36 @@
 #   bitget  : collector-bitget   bitget.db    bitget_parquet   127.0.0.1:9503   (profil bitget)
 #
 # Bursa selain Binance tidak ikut jalan pada `docker compose up -d`; nyalakan per bursa, mis.:
-#   docker compose up -d collector-okx exporter-okx
-# Binary dibangun di host (./build) dan di-mount ke /app. Setelah build ulang: docker compose restart <service>.
+#   docker compose --profile okx up -d collector-okx exporter-okx
+# Semua bursa sekaligus:
+#   docker compose --profile bybit --profile okx --profile bitget up -d
+#
+# Binary dibangun oleh ./tools/build.sh (di dalam container build) ke ./build dan di-mount ke /app.
+# Setelah build ulang: docker compose restart <service>.
+# Label ":z" pada volume dibutuhkan di host dengan SELinux (Rocky, RHEL); tidak berefek di host lain.
 
 x-common: &common
   build: .
   image: vega-runtime
   user: "${UID:-1000}:${GID:-1000}"
   restart: unless-stopped
-  volumes: ["./data:/data", "./build:/app:ro"]
+  volumes: ["./data:/data:z", "./build:/app:ro,z"]
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
 
 x-collector: &collector
   <<: *common
   network_mode: host
   stop_grace_period: 15s
+
+# Exporter tidak menangani SIGTERM, sehingga Docker selalu menunggu batas waktu lalu mematikannya
+# paksa. Batas dipendekkan agar stop tidak menunggu 10 detik.
+x-exporter: &exporter
+  <<: *common
+  stop_grace_period: 2s
 
 services:
   # ---------------------------------------------------------------- Binance
@@ -30,7 +46,7 @@ services:
       BINANCE_API_KEY: ${BINANCE_API_KEY:?isi BINANCE_API_KEY di .env}
 
   exporter:
-    <<: *common
+    <<: *exporter
     command: /app/exporter --db /data/hot.db --out /data/parquet --loop-sec 300 --keep-days 7
 
   # ---------------------------------------------------------------- Bybit (JSON)
@@ -40,7 +56,7 @@ services:
     command: /app/collector --db /data/bybit.db --feed bybit --conns 3 --live-port 9501
 
   exporter-bybit:
-    <<: *common
+    <<: *exporter
     profiles: ["bybit"]
     command: /app/exporter --db /data/bybit.db --out /data/bybit_parquet --loop-sec 300 --keep-days 7
 
@@ -51,7 +67,7 @@ services:
     command: /app/collector --db /data/okx.db --feed okx --conns 3 --live-port 9502
 
   exporter-okx:
-    <<: *common
+    <<: *exporter
     profiles: ["okx"]
     command: /app/exporter --db /data/okx.db --out /data/okx_parquet --loop-sec 300 --keep-days 7
 
@@ -62,7 +78,7 @@ services:
     command: /app/collector --db /data/bitget.db --feed bitget --conns 3 --live-port 9503
 
   exporter-bitget:
-    <<: *common
+    <<: *exporter
     profiles: ["bitget"]
     command: /app/exporter --db /data/bitget.db --out /data/bitget_parquet --loop-sec 300 --keep-days 7
 
@@ -72,6 +88,6 @@ services:
     profiles: ["tools"]
     restart: "no"
     entrypoint: ["duckdb", "-init", "/query.sql"]
-    volumes: ["./data:/data", "./query.sql:/query.sql:ro"]
+    volumes: ["./data:/data:z", "./query.sql:/query.sql:ro,z"]
     stdin_open: true
     tty: true

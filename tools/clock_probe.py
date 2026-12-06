@@ -1,26 +1,67 @@
 #!/usr/bin/env python3
-"""Ukur RTT dan offset jam lokal terhadap server Binance lewat /api/v3/time."""
+"""Perkiraan selisih jam lokal terhadap Binance.
+
+Offset diambil dari sampel dengan RTT terkecil, karena galat perkiraan
+sebanding dengan RTT/2 dan sampel RTT kecil paling mendekati simetris.
+Offset > 0 berarti jam lokal tertinggal.
+"""
 import http.client
 import json
+import ssl
 import statistics
+import sys
 import time
 
 HOST = "data-api.binance.vision"
-N = 30
+PATH = "/api/v3/time"
+SAMPLES = 40
+BEST = 8
+SPACING_S = 0.15
 
-conn = http.client.HTTPSConnection(HOST, timeout=10)
-rtts, offsets = [], []
-for i in range(N):
-    t0 = time.time()
-    conn.request("GET", "/api/v3/time", headers={"User-Agent": "vega-clock-probe"})
-    body = conn.getresponse().read()
-    t1 = time.time()
-    server_ms = json.loads(body)["serverTime"]
-    if i > 0:  # sampel pertama memuat handshake TCP dan TLS
-        rtts.append((t1 - t0) * 1000)
-        offsets.append(server_ms - (t0 + t1) / 2 * 1000)  # > 0: jam lokal tertinggal
-    time.sleep(0.5)
 
-print(f"RTT    : median={statistics.median(rtts):.0f} ms  min={min(rtts):.0f}  maks={max(rtts):.0f}")
-print(f"Offset : median={statistics.median(offsets):+.0f} ms  min={min(offsets):+.0f}  maks={max(offsets):+.0f}")
-print("Offset > 0 berarti jam lokal tertinggal. Ketelitian offset sekitar setengah RTT.")
+def connect():
+    return http.client.HTTPSConnection(
+        HOST, timeout=5, context=ssl.create_default_context())
+
+
+def main():
+    conn = connect()
+    rtts = []
+    pairs = []  # (rtt_ms, offset_ms)
+    for _ in range(SAMPLES):
+        try:
+            t0 = time.time()
+            conn.request("GET", PATH)
+            resp = conn.getresponse()
+            body = resp.read()
+            t1 = time.time()
+            server_ms = json.loads(body)["serverTime"]
+        except Exception:
+            conn.close()
+            conn = connect()
+            time.sleep(SPACING_S)
+            continue
+        rtt_ms = (t1 - t0) * 1000.0
+        offset_ms = server_ms - ((t0 + t1) / 2.0) * 1000.0
+        rtts.append(rtt_ms)
+        pairs.append((rtt_ms, offset_ms))
+        time.sleep(SPACING_S)
+    conn.close()
+
+    if len(pairs) < BEST:
+        print("clock_probe: sampel tidak cukup (%d)" % len(pairs), file=sys.stderr)
+        return 1
+
+    best = sorted(pairs)[:BEST]
+    offsets = [o for _, o in best]
+    print("RTT    : median=%d ms  min=%d  maks=%d" % (
+        statistics.median(rtts), min(rtts), max(rtts)))
+    print("Offset : median=%+d ms  min=%+d  maks=%+d" % (
+        statistics.median(offsets), min(offsets), max(offsets)))
+    print("Offset > 0 berarti jam lokal tertinggal. "
+          "Ketelitian offset sekitar setengah RTT.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -12,11 +12,17 @@
 //   --grace-sec N     toleransi data telat sebelum jam dianggap penuh (default 120)
 //   --loop-sec N      0 = sekali jalan; >0 = ulangi tiap N detik
 //   --keep-days N     simpan N tanggal UTC terakhir (termasuk hari ini); 0 = tanpa penghapusan (default)
+//   --mem-mb N        batas memori DuckDB dalam MB (default 2048)
+//   --threads N       jumlah thread DuckDB; 0 = bawaan DuckDB (default)
+//   --tmp-dir DIR     direktori file sementara DuckDB saat data melebihi batas memori
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <stdexcept>
 #include <thread>
 #include "duckdb.hpp"
 #include "hot_store.hpp"
@@ -83,27 +89,45 @@ static void export_hour(duckdb::Connection& con, const std::string& db,
 }
 
 int main(int argc, char** argv) {
-  std::string db = "hot.db", out = "data";
+  std::string db = "hot.db", out = "data", tmp_dir;
   int grace = 120, loop = 0, keep_days = 0;  // grace: toleransi data telat (detik); loop 0 = sekali jalan
+  int mem_mb = 2048, threads = 0;            // threads 0 = bawaan DuckDB
   for (int i = 1; i < argc; ++i) {
     if (!strcmp(argv[i], "--db") && i + 1 < argc) db = argv[++i];
     else if (!strcmp(argv[i], "--out") && i + 1 < argc) out = argv[++i];
     else if (!strcmp(argv[i], "--grace-sec") && i + 1 < argc) grace = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--loop-sec") && i + 1 < argc) loop = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--keep-days") && i + 1 < argc) keep_days = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--mem-mb") && i + 1 < argc) mem_mb = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--threads") && i + 1 < argc) threads = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--tmp-dir") && i + 1 < argc) tmp_dir = argv[++i];
   }
   try {
     duckdb::DuckDB ddb(nullptr);
     duckdb::Connection con(ddb);
-    con.Query("SET memory_limit='2GB'");
-    auto r = con.Query("INSTALL sqlite; LOAD sqlite;");
-    if (r->HasError()) throw std::runtime_error(r->GetError());
+    auto run = [&](const std::string& sql) {
+      auto r = con.Query(sql);
+      if (r->HasError()) throw std::runtime_error(r->GetError());
+    };
+    run("SET memory_limit='" + std::to_string(mem_mb) + "MB'");
+    if (threads > 0) run("SET threads=" + std::to_string(threads));
+    if (!tmp_dir.empty()) {
+      fs::create_directories(tmp_dir);
+      run("SET temp_directory='" + tmp_dir + "'");
+    }
+    run("INSTALL sqlite; LOAD sqlite;");
 
     HotStore hot(db);
     do {
       int64_t wm = hot.watermark();
-      if (wm) hot.delete_range(hot.min_ts(), wm);  // bersihkan sisa crash sebelumnya
-      int64_t start = wm ? wm : hot.min_ts();
+      int64_t lo = hot.min_ts();  // 0 = tabel kosong
+      if (wm && lo && lo < wm) {
+        hot.delete_range(lo, wm);  // bersihkan sisa crash sebelumnya
+        lo = hot.min_ts();
+      }
+      // Mulai dari data tertua yang masih ada, tidak lebih awal dari watermark.
+      // Tabel kosong: tidak ada yang diekspor (tidak membuat file Parquet kosong).
+      int64_t start = lo ? std::max(wm, lo) : 0;
       if (start) {
         start -= start % NS_HOUR;
         int64_t limit = now_ns() - (int64_t)grace * 1'000'000'000LL;
