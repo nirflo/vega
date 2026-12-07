@@ -1,12 +1,13 @@
 #!/bin/sh
 set -eu
+DATA="${VEGA_DATA:-$HOME/vega/data}"; mkdir -p "$DATA/reports"
 SEC="${1:-120}"
 EX="${EX:-binance}"
 case "$EX" in
-  binance) SVC=vega-collector@binance; PORT=9500; DBF=/var/lib/vega/hot.db ;;
-  bybit)   SVC=vega-collector@bybit;   PORT=9501; DBF=/var/lib/vega/bybit.db ;;
-  okx)     SVC=vega-collector@okx;     PORT=9502; DBF=/var/lib/vega/okx.db ;;
-  bitget)  SVC=vega-collector@bitget;  PORT=9503; DBF=/var/lib/vega/bitget.db ;;
+  binance) SVC=vega-collector@binance; PORT=9500; DBF=$DATA/binance/hot.db ;;
+  bybit)   SVC=vega-collector@bybit;   PORT=9501; DBF=$DATA/bybit/hot.db ;;
+  okx)     SVC=vega-collector@okx;     PORT=9502; DBF=$DATA/okx/hot.db ;;
+  bitget)  SVC=vega-collector@bitget;  PORT=9503; DBF=$DATA/bitget/hot.db ;;
   *) echo "EX harus binance, bybit, okx, atau bitget" >&2; exit 1 ;;
 esac
 SAMPLE_MS="${SAMPLE_MS:-60}"
@@ -15,7 +16,7 @@ WITH_LOOP="${WITH_LOOP:-1}"
 BIN=/opt/vega/bin
 cd "$(dirname "$0")/.."
 [ -x tools/preflight.sh ] && { ./tools/preflight.sh || exit 3; }
-OUT="latency_${EX}_$(date +%Y%m%d_%H%M).txt"
+OUT="$DATA/reports/latency_${EX}_$(date +%Y%m%d_%H%M).txt"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
@@ -43,7 +44,7 @@ START="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
 
 SQL_PID=""
 if [ "$WITH_SQLITE" = "1" ]; then
-  sudo -u vega "$BIN/lat_probe" --db "$DBF" --seconds "$SEC" < /dev/null > "$TMP/sqlite.txt" 2>&1 &
+  "$BIN/lat_probe" --db "$DBF" --seconds "$SEC" < /dev/null > "$TMP/sqlite.txt" 2>&1 &
   SQL_PID=$!
 else
   echo "dilewati (aktifkan dengan WITH_SQLITE=1 pada run terpisah)" > "$TMP/sqlite.txt"

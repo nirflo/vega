@@ -39,6 +39,6 @@ done
 echo
 printf 'total RSS anonim semua unit: %s MB\n' "$(kb "$tot_anon")"
 free -m | awk 'NR==2{printf "sistem: total=%s MB used=%s MB available=%s MB\n", $2, $3, $7}'
-if [ -d /var/lib/vega ]; then
-  printf 'data: '; du -sh /var/lib/vega 2>/dev/null | awk '{print $1}'
+if [ -d ${VEGA_DATA:-$HOME/vega/data} ]; then
+  printf 'data: '; du -sh ${VEGA_DATA:-$HOME/vega/data} 2>/dev/null | awk '{print $1}'
 fi

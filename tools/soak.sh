@@ -1,19 +1,20 @@
 #!/usr/bin/env bash
 set -uo pipefail
+DATA="${VEGA_DATA:-$HOME/vega/data}"; mkdir -p "$DATA/reports"
 cd "$(dirname "$0")/.."
 sh tools/preflight.sh || exit 1
 
 EX="${EX:-binance}"
 case "$EX" in
-  binance) DBF=/var/lib/vega/hot.db;    PQ=/var/lib/vega/parquet ;;
-  bybit|okx|bitget) DBF=/var/lib/vega/$EX.db; PQ=/var/lib/vega/${EX}_parquet ;;
+  binance) DBF=$DATA/binance/hot.db; PQ=$DATA/binance/parquet ;;
+  bybit|okx|bitget) DBF=$DATA/$EX/hot.db; PQ=$DATA/$EX/parquet ;;
   *) echo "EX harus binance, bybit, okx, atau bitget" >&2; exit 1 ;;
 esac
 SVC="vega-collector@$EX"
 TIMER="vega-export@$EX.timer"
 MIN=${1:-30}
 WARM=${2:-3}
-OUT=soak_${EX}_$(date -u +%Y%m%d_%H%M).txt
+OUT=$DATA/reports/soak_${EX}_$(date -u +%Y%m%d_%H%M).txt
 RAW=$OUT.raw
 
 printf 'Ini menghapus %s* dan %s. Ketik YA untuk lanjut: ' "$DBF" "$PQ"
@@ -33,7 +34,7 @@ sudo rm -rf "$DBF" "$DBF-wal" "$DBF-shm" "$PQ"
 sudo systemctl start "$SVC"
 S=$(date +%s)
 
-sudo -u vega /opt/vega/bin/soak_check --db "$DBF" --warmup-min "$WARM" --duration-min "$MIN" 2>&1 | tee "$RAW"
+/opt/vega/bin/soak_check --db "$DBF" --warmup-min "$WARM" --duration-min "$MIN" 2>&1 | tee "$RAW"
 RC=${PIPESTATUS[0]}
 
 W0=$((S + WARM * 60))

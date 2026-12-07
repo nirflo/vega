@@ -10,9 +10,10 @@ SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN_SRC="${BIN_SRC:-$SRC/build}"
 DUCK_LIB="${DUCK_LIB:-}"
 PREFIX=/opt/vega
-DATA=/var/lib/vega
+DATA="${VEGA_DATA:-$SRC/data}"
 CONF=/etc/vega
-SVC_USER=vega
+SVC_USER="${SUDO_USER:-$(id -un)}"; SVC_GROUP="$(id -gn "$SVC_USER")"
+[[ "$SVC_USER" != root ]] || { echo "jalankan lewat sudo dari user biasa, bukan root"; exit 1; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -66,8 +67,8 @@ if [[ -z "$ROOT" ]]; then
   id "$SVC_USER" &>/dev/null || useradd --system --home-dir "$DATA" --shell /sbin/nologin "$SVC_USER"
 fi
 install -d -m 0755 "$ROOT$PREFIX/bin" "$ROOT$PREFIX/lib"
-install -d -m 0750 "$ROOT$DATA" "$ROOT$CONF"
-[[ -n "$ROOT" ]] || chown "$SVC_USER:$SVC_USER" "$DATA"
+install -d -m 0750 "$ROOT$CONF"
+for d in "" /binance /bybit /okx /bitget /tmp /reports; do install -d -m 0750 "$ROOT$DATA$d"; [[ -n "$ROOT" ]] || chown "$SVC_USER:$SVC_GROUP" "$DATA$d"; done
 
 log "binary ke $PREFIX"
 for b in collector exporter soak_check lat_probe live_reader loop_probe; do
@@ -164,6 +165,7 @@ Persistent=true
 WantedBy=timers.target
 EOF
 
+sed -i -e "s#User=vega#User=$SVC_USER#" -e "s#Group=vega#Group=$SVC_GROUP#" -e "s#/var/lib/vega#$DATA#g" -e "s#ProtectHome=yes#ProtectHome=read-only#" "$UNITS/vega-collector@.service" "$UNITS/vega-export@.service"
 log "file konfigurasi $CONF/*.env (yang sudah ada tidak ditimpa)"
 write_env() {  # $1 = nama; isi dari stdin
   local f="$ROOT$CONF/$1.env"
@@ -175,24 +177,24 @@ if [[ -f "$SRC/.env" ]]; then
   k="$(read_env_key "$SRC/.env" BINANCE_API_KEY)"
   if [[ -n "$k" ]]; then API_KEY="$k"; echo "   BINANCE_API_KEY diambil dari $SRC/.env (nilainya tidak ditampilkan)"; fi
 fi
-EXP="--keep-days 7 --mem-mb 300 --threads 1 --tmp-dir $DATA/.duck_tmp"
+EXP="--keep-days 7 --mem-mb 300 --threads 1 --tmp-dir $DATA/tmp/duck"
 
 write_env binance <<EOF
 BINANCE_API_KEY=$API_KEY
-VEGA_ARGS=--db $DATA/hot.db --feed binance --conns 3 --live-port 9500
-EXPORT_ARGS=--db $DATA/hot.db --out $DATA/parquet $EXP
+VEGA_ARGS=--db $DATA/binance/hot.db --feed binance --conns 3 --live-port 9500
+EXPORT_ARGS=--db $DATA/binance/hot.db --out $DATA/binance/parquet $EXP
 EOF
 write_env bybit <<EOF
-VEGA_ARGS=--db $DATA/bybit.db --feed bybit --conns 3 --live-port 9501
-EXPORT_ARGS=--db $DATA/bybit.db --out $DATA/bybit_parquet $EXP
+VEGA_ARGS=--db $DATA/bybit/hot.db --feed bybit --conns 3 --live-port 9501
+EXPORT_ARGS=--db $DATA/bybit/hot.db --out $DATA/bybit/parquet $EXP
 EOF
 write_env okx <<EOF
-VEGA_ARGS=--db $DATA/okx.db --feed okx --conns 3 --live-port 9502
-EXPORT_ARGS=--db $DATA/okx.db --out $DATA/okx_parquet $EXP
+VEGA_ARGS=--db $DATA/okx/hot.db --feed okx --conns 3 --live-port 9502
+EXPORT_ARGS=--db $DATA/okx/hot.db --out $DATA/okx/parquet $EXP
 EOF
 write_env bitget <<EOF
-VEGA_ARGS=--db $DATA/bitget.db --feed bitget --conns 3 --live-port 9503
-EXPORT_ARGS=--db $DATA/bitget.db --out $DATA/bitget_parquet $EXP
+VEGA_ARGS=--db $DATA/bitget/hot.db --feed bitget --conns 3 --live-port 9503
+EXPORT_ARGS=--db $DATA/bitget/hot.db --out $DATA/bitget/parquet $EXP
 EOF
 
 log "batas ukuran journal"
