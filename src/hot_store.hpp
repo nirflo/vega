@@ -15,7 +15,7 @@ class HotStore {
     sqlite3_busy_timeout(db_, 10000);
     exec("PRAGMA journal_mode=WAL;"
          "PRAGMA synchronous=NORMAL;"
-         "PRAGMA cache_size=-65536;");  // 64 MB
+         "PRAGMA cache_size=-8192;");   // 8 MB
     // PK (ts, sym): insert hampir selalu append di ujung B-tree,
     // range scan per waktu murah, trim per waktu murah.
     exec("CREATE TABLE IF NOT EXISTS ticks("
