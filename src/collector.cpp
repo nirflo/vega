@@ -3,6 +3,10 @@
 // Mendeteksi detik yang terlewat (termasuk downtime saat restart) dan mencatatnya ke tabel gaps.
 // Siaran ke model tidak pernah menunggu SQLite: hambatan disk hanya menambah antrean di thread DB.
 //
+// Penulisan ke SQLite yang gagal karena database sedang terkunci (misalnya exporter sedang menghapus
+// data) dicoba ulang dengan jeda bertambah; bucket tetap aman di antrean memori selama percobaan.
+// Proses hanya berhenti bila kegagalan bukan karena kunci, atau percobaan ulang habis.
+//
 //   --feed sim|binance|bybit|okx|bitget   (default sim)
 //   --symbols N          sim: jumlah simbol (default 2500); bursa: ambil N simbol merata (default: semua aktif)
 //   --conns N            jumlah koneksi WebSocket minimum (default 3); ditambah bila simbol melebihi batas per koneksi
@@ -15,6 +19,8 @@
 // dengan --db dan --live-port sendiri.
 #include <boost/json/src.hpp>  // Boost.JSON header-only: cukup di SATU translation unit
 
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <csignal>
 #include <cstdio>
@@ -23,7 +29,10 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <thread>
 #include <utility>
+#include <vector>
 #include "binance_feed.hpp"
 #include "exch_feed.hpp"
 #include "feed.hpp"
@@ -38,9 +47,30 @@ static constexpr int kSettleMs = 10;
 static constexpr int kIdleUs = 200;
 // Peringatan bila thread DB tertinggal sebanyak ini (kelipatannya) bucket.
 static constexpr size_t kBacklogWarn = 10;
+// Percobaan ulang saat database terkunci: jeda 1, 2, 3, ... detik. Total maksimum sekitar 28 detik
+// di luar busy_timeout SQLite pada tiap percobaan.
+static constexpr int kDbAttempts = 8;
 
 static std::atomic<bool> g_stop{false};
 static void on_sig(int) { g_stop = true; }
+
+// Jalankan fn; ulangi bila gagal karena database terkunci/sibuk. Kegagalan lain dilempar ulang.
+template <class F>
+static void retry_db(const char* what, F&& fn) {
+  for (int attempt = 1;; ++attempt) {
+    try {
+      fn();
+      return;
+    } catch (const std::exception& e) {
+      const std::string m = e.what();
+      const bool transient =
+          m.find("locked") != std::string::npos || m.find("busy") != std::string::npos;
+      if (!transient || attempt >= kDbAttempts) throw;
+      fprintf(stderr, "db %s: percobaan %d/%d gagal: %s\n", what, attempt, kDbAttempts, e.what());
+      std::this_thread::sleep_for(std::chrono::seconds(attempt));
+    }
+  }
+}
 
 int main(int argc, char** argv) {
   std::string db_path = "hot.db";
@@ -135,8 +165,15 @@ int main(int argc, char** argv) {
 
     std::thread db_th([&] {
       try {
-        // Mulai dari ts terakhir di DB, jadi downtime saat restart juga tercatat sebagai gap.
-        int64_t last_ts = store.max_ts();
+        // Mulai dari ts terakhir yang pernah ditulis, jadi downtime saat restart juga tercatat sebagai gap.
+        // Bila exporter sudah mengosongkan tabel ticks, ts terakhir diambil dari watermark
+        // (watermark = awal jam berikutnya, sehingga detik terakhir yang diekspor adalah wm - 1 detik).
+        int64_t last_ts = 0;
+        retry_db("init", [&] {
+          last_ts = store.max_ts();
+          const int64_t wm = store.watermark();
+          if (wm > NS_SEC && wm - NS_SEC > last_ts) last_ts = wm - NS_SEC;
+        });
         uint64_t total = 0;
         for (;;) {
           std::vector<Tick> rows;
@@ -159,13 +196,13 @@ int main(int argc, char** argv) {
           }
 
           auto t0 = std::chrono::steady_clock::now();
-          store.insert_batch(rows.data(), rows.size());
+          retry_db("insert", [&] { store.insert_batch(rows.data(), rows.size()); });
           auto ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t0).count();
 
           // Gap dicatat setelah data berhasil ditulis.
           for (const auto& g : gaps) {
-            store.insert_gap(-1, g.first, g.second);
+            retry_db("gap", [&] { store.insert_gap(-1, g.first, g.second); });
             fprintf(stderr, "GAP %lld..%lld (%lld detik)\n",
                     (long long)(g.first / NS_SEC), (long long)(g.second / NS_SEC),
                     (long long)((g.second - g.first) / NS_SEC + 1));
