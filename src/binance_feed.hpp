@@ -46,7 +46,10 @@ inline constexpr int64_t kAliveMs = 25'000;         // tanpa frame > ini: koneks
 inline constexpr int64_t kDeadMs = 45'000;          // tanpa frame > ini: paksa reconnect
 inline constexpr int64_t kReportMs = 30'000;
 inline constexpr int kStaggerMs = 3'000;            // jeda antar start koneksi
-inline constexpr int64_t kSampleDelayNs = 30'000'000;  // ambil snapshot 30 ms setelah batas detik
+// Snapshot diambil sample_delay_ms setelah batas detik, supaya update yang sedang di jalan (lag) ikut masuk.
+// Nilai bawaan per bursa dipilih dari lag terukur (lihat default_sample_delay_ms); bisa diubah dengan --sample-delay-ms.
+inline constexpr int kDefaultSampleDelayMs = 30;
+inline constexpr int kMaxSampleDelayMs = 500;
 inline constexpr int64_t kNsSec = 1'000'000'000LL;
 inline constexpr uint16_t kTemplateBestBidAsk = 10001;
 inline constexpr uint16_t kSchemaId = 1;
@@ -57,6 +60,7 @@ struct BinanceConfig {
   std::string sbe_port = "443";
   std::string rest_host = "data-api.binance.vision";
   int connections = 3;
+  int sample_delay_ms = kDefaultSampleDelayMs;
 };
 
 inline int64_t steady_ms() {
@@ -317,7 +321,7 @@ class SbeConnection {
     for (size_t i = 0; i < quotes_.size(); ++i) {
       const Quote& q = quotes_[i];
       if (!q.valid) continue;
-      out.push_back(Tick{ts, sym_ids_[i], q.bid_px, q.ask_px, q.bid_qty, q.ask_qty});
+      out.push_back(Tick{ts, sym_ids_[i], quote_age_ms(ts, q.ev_us), q.bid_px, q.ask_px, q.bid_qty, q.ask_qty});
     }
   }
 
@@ -555,6 +559,8 @@ class BinanceSbeFeed : public Feed {
   }
 
   void run(TickQueue& q, std::atomic<bool>& stop) override {
+    const int64_t delay_ns = (int64_t)cfg_.sample_delay_ms * 1'000'000LL;
+    fprintf(stderr, "[sbe] jeda snapshot %d ms setelah batas detik\n", cfg_.sample_delay_ms);
     seed_from_rest();
 
     std::vector<Tick> buf;
@@ -576,7 +582,7 @@ class BinanceSbeFeed : public Feed {
 
       int64_t now = now_ns();
       int64_t T = now - now % kNsSec;
-      if (T > last_bucket && now >= T + kSampleDelayNs) {
+      if (T > last_bucket && now >= T + delay_ns) {
         buf.clear();
         for (auto& c : conns_)
           if (c->alive(ms)) c->snapshot(buf, T);
@@ -601,7 +607,7 @@ class BinanceSbeFeed : public Feed {
         last_rep = ms;
       }
 
-      int64_t next = (T > last_bucket) ? T + kSampleDelayNs : T + kNsSec + kSampleDelayNs;
+      int64_t next = (T > last_bucket) ? T + delay_ns : T + kNsSec + delay_ns;
       int64_t wait = next - now_ns();
       if (wait > 0)
         std::this_thread::sleep_for(std::chrono::nanoseconds(std::min<int64_t>(wait, 20'000'000)));

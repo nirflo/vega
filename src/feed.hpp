@@ -37,7 +37,7 @@ class SimFeed : public Feed {
       for (size_t s = 0; s < px_.size(); ++s) {
         px_[s] += (int64_t)(px_[s] * step(rng_));
         int64_t spread = px_[s] / 10000;  // 1 bps
-        Tick t{ts, (int32_t)s, px_[s], px_[s] + spread, qty(rng_), qty(rng_)};
+        Tick t{ts, (int32_t)s, kAgeUnknown, px_[s], px_[s] + spread, qty(rng_), qty(rng_)};
         while (!q.push(t)) {                       // backpressure
           if (stop.load()) return;
           std::this_thread::yield();

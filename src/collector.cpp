@@ -13,6 +13,9 @@
 //   --rest-host H        binance: data-api.binance.vision; bursa lain: host REST bawaan bursa
 //   --sbe-host H         binance: stream-sbe.binance.com; bursa lain: host WebSocket bawaan bursa
 //   --live-port P        siaran TCP lokal ke model (127.0.0.1:P); 0 = mati (default)
+//   --sample-delay-ms N  jeda snapshot setelah batas detik, 0..500 (default per bursa: binance 15, bybit 20,
+//                        okx 20 (bbo-tbt) atau 30 (tickers), bitget 30; sim 30)
+//   --okx-channel C      okx: bbo-tbt (default, 10 ms, otomatis turun ke tickers bila ditolak) atau tickers (100 ms)
 //   env BINANCE_API_KEY  wajib untuk --feed binance (bybit, okx, bitget memakai data publik tanpa kunci)
 //
 // Satu proses collector = satu bursa. Untuk beberapa bursa jalankan beberapa proses, masing-masing
@@ -77,6 +80,7 @@ int main(int argc, char** argv) {
   std::string feed_kind = "sim";
   int n_sym = -1;  // -1 = default per jenis feed
   int live_port = 0;
+  int delay_ms = -1;  // -1 = bawaan per bursa
   vega::BinanceConfig bcfg;
   vega::ExchOpts xopts;  // host yang diatur eksplisit untuk bursa selain Binance
   for (int i = 1; i < argc; ++i) {
@@ -87,7 +91,18 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--rest-host") && i + 1 < argc) { bcfg.rest_host = argv[++i]; xopts.rest_host = bcfg.rest_host; }
     else if (!strcmp(argv[i], "--sbe-host") && i + 1 < argc) { bcfg.sbe_host = argv[++i]; xopts.ws_host = bcfg.sbe_host; }
     else if (!strcmp(argv[i], "--live-port") && i + 1 < argc) live_port = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--sample-delay-ms") && i + 1 < argc) delay_ms = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--okx-channel") && i + 1 < argc) xopts.okx_channel = argv[++i];
   }
+  if (xopts.okx_channel != "bbo-tbt" && xopts.okx_channel != "tickers") {
+    fprintf(stderr, "fatal: --okx-channel harus bbo-tbt atau tickers\n");
+    return 1;
+  }
+  if (delay_ms > vega::kMaxSampleDelayMs) {
+    fprintf(stderr, "fatal: --sample-delay-ms harus 0..%d\n", vega::kMaxSampleDelayMs);
+    return 1;
+  }
+  if (delay_ms < 0) delay_ms = vega::default_sample_delay_ms(feed_kind, xopts.okx_channel);
   std::signal(SIGINT, on_sig);
   std::signal(SIGTERM, on_sig);
 
@@ -119,6 +134,7 @@ int main(int argc, char** argv) {
         return 1;
       }
       bcfg.api_key = key;  // tidak pernah dicetak
+      bcfg.sample_delay_ms = delay_ms;
       auto names = vega::fetch_universe(bcfg.rest_host);
       if (names.empty()) throw std::runtime_error("universe kosong");
       if (n_sym > 0 && (size_t)n_sym < names.size()) names = vega::pick_evenly(names, (size_t)n_sym);
@@ -139,7 +155,7 @@ int main(int argc, char** argv) {
       fprintf(stderr, "universe: %zu symbols (%s)\n", names.size(), adapter->tag());
       n_feed = names.size();
       symbols_json = make_symbols_json(names, ids);
-      feed = std::make_unique<vega::ExchFeed>(adapter, insts, ids, bcfg.connections);
+      feed = std::make_unique<vega::ExchFeed>(adapter, insts, ids, bcfg.connections, delay_ms);
     } else {
       fprintf(stderr, "fatal: --feed harus sim, binance, bybit, okx, atau bitget\n");
       return 1;

@@ -21,11 +21,13 @@ class HotStore {
     exec("CREATE TABLE IF NOT EXISTS ticks("
          " ts INTEGER NOT NULL, sym INTEGER NOT NULL,"
          " bid_px INTEGER, ask_px INTEGER, bid_qty INTEGER, ask_qty INTEGER,"
+         " age_ms INTEGER,"
          " PRIMARY KEY(ts, sym)) WITHOUT ROWID;"
          "CREATE TABLE IF NOT EXISTS symbols(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);"
          "CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v INTEGER) WITHOUT ROWID;"
          "INSERT OR IGNORE INTO meta VALUES('wm',0);"
          "CREATE TABLE IF NOT EXISTS gaps(sym INTEGER, from_ts INTEGER, to_ts INTEGER);");
+    migrate_age_ms();
   }
   ~HotStore() {
     if (ins_) sqlite3_finalize(ins_);
@@ -93,7 +95,8 @@ class HotStore {
   // Satu batch = satu transaksi. INSERT OR IGNORE => backfill/replay aman diulang.
   void insert_batch(const Tick* t, size_t n) {
     if (!ins_)
-      ins_ = prepare("INSERT OR IGNORE INTO ticks VALUES(?,?,?,?,?,?)");
+      ins_ = prepare("INSERT OR IGNORE INTO ticks(ts,sym,bid_px,ask_px,bid_qty,ask_qty,age_ms) "
+                     "VALUES(?,?,?,?,?,?,?)");
     exec("BEGIN");
     try {
       for (size_t i = 0; i < n; ++i) {
@@ -103,6 +106,8 @@ class HotStore {
         sqlite3_bind_int64(ins_, 4, t[i].ask_px);
         sqlite3_bind_int64(ins_, 5, t[i].bid_qty);
         sqlite3_bind_int64(ins_, 6, t[i].ask_qty);
+        if (t[i].age_ms == kAgeUnknown) sqlite3_bind_null(ins_, 7);
+        else sqlite3_bind_int(ins_, 7, t[i].age_ms);
         step_done(ins_);
         sqlite3_reset(ins_);
       }
@@ -139,6 +144,24 @@ class HotStore {
   }
 
  private:
+  // Database lama belum punya kolom age_ms. Baris lama dibiarkan NULL (umur tidak diketahui).
+  // Collector dan exporter sama-sama membuka HotStore, jadi migrasi harus aman bila keduanya berlomba.
+  void migrate_age_ms() {
+    bool has = false;
+    sqlite3_stmt* st = prepare("PRAGMA table_info(ticks)");
+    while (sqlite3_step(st) == SQLITE_ROW) {
+      const unsigned char* nm = sqlite3_column_text(st, 1);
+      if (nm && std::string(reinterpret_cast<const char*>(nm)) == "age_ms") has = true;
+    }
+    sqlite3_finalize(st);
+    if (has) return;
+    try {
+      exec("ALTER TABLE ticks ADD COLUMN age_ms INTEGER");
+    } catch (const std::exception& e) {
+      if (std::string(e.what()).find("duplicate column") == std::string::npos) throw;
+    }
+  }
+
   [[noreturn]] void fail(const char* what) {
     throw std::runtime_error(std::string("sqlite ") + what + ": " + sqlite3_errmsg(db_));
   }

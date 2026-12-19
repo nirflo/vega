@@ -3,7 +3,8 @@
 //
 // Pola sama dengan BinanceSbeFeed: tiap koneksi = 1 thread (Beast blocking) yang hanya menyimpan
 // quote terakhir per simbol; thread yang memanggil run() adalah satu-satunya producer SPSC dan
-// mengambil snapshot tiap detik pada T + kSampleDelayNs. Collector, siaran TCP, dan SQLite tidak berubah.
+// mengambil snapshot tiap detik pada T + jeda snapshot (--sample-delay-ms). Collector, siaran TCP, dan SQLite
+// hanya bertambah kolom age_ms.
 //
 // Yang khas per bursa hanya adapter (kelas turunan ExchAdapter):
 //   1. universe(): simbol yang sedang aktif diperdagangkan + quote awal (seed) dari REST
@@ -50,7 +51,18 @@ inline bool parse_qty_1e8_sat(std::string_view s, int64_t& out) {
 struct ExchOpts {
   std::string rest_host;  // kosong = bawaan bursa
   std::string ws_host;    // kosong = bawaan bursa
+  std::string okx_channel = "bbo-tbt";  // OKX: bbo-tbt (10 ms) atau tickers (100 ms)
 };
+
+// Jeda snapshot bawaan per bursa (ms), dipilih dari lag terukur: median 4-5 ms (Binance), 7-10 ms (Bybit),
+// p99 sekitar 5 dan 13 ms. OKX tickers dan Bitget memakai 30 ms karena sebarannya lebih lebar.
+// Catatan: mengubah jeda mengubah arti data tersimpan; kolom age_ms mencatat umur quote sebenarnya.
+inline int default_sample_delay_ms(const std::string& kind, const std::string& okx_channel) {
+  if (kind == "binance") return 15;
+  if (kind == "bybit") return 20;
+  if (kind == "okx") return okx_channel == "tickers" ? 30 : 20;
+  return 30;
+}
 
 struct ExchInst {
   std::string native;  // nama untuk subscribe dan pencocokan pesan
@@ -66,7 +78,8 @@ struct ExchUpdate {
 
 class ExchAdapter {
  public:
-  enum class Parse { Ok, Unknown, Bad };
+  // Reconnect: adapter meminta koneksi diputus dan subscribe ulang (setelah mengubah pilihan channel).
+  enum class Parse { Ok, Unknown, Bad, Reconnect };
   virtual ~ExchAdapter() = default;
 
   virtual const char* tag() const = 0;
@@ -225,13 +238,18 @@ class BybitAdapter final : public ExchAdapter {
   ExchOpts o_;
 };
 
-// ---------------------------------------------------------------- OKX (JSON, tickers)
-// wss://ws.okx.com:8443/ws/v5/public, channel tickers (bidPx/bidSz/askPx/askSz, dorong saat ada perubahan).
+// ---------------------------------------------------------------- OKX (JSON, bbo-tbt atau tickers)
+// wss://ws.okx.com:8443/ws/v5/public.
+//   bbo-tbt: snapshot 1 level, dorong tiap 10 ms bila berubah; data asks/bids [harga, qty, "0", jumlah order],
+//            instId ada di arg (bukan di data).
+//   tickers: bidPx/bidSz/askPx/askSz, paling cepat 1 update per 100 ms.
+// Dokumentasi OKX menyebut bbo-tbt untuk semua tingkat biaya, tetapi satu kalimat menyebut perlu login.
+// Bila server menolak subscribe bbo-tbt, adapter beralih ke tickers dan koneksi subscribe ulang.
 // Batas dokumen: 480 pesan subscribe per koneksi per jam, 3 koneksi baru per detik per IP,
 // koneksi diputus bila 30 detik tanpa data (ping teks "ping" dibalas "pong").
 class OkxAdapter final : public ExchAdapter {
  public:
-  explicit OkxAdapter(ExchOpts o) : o_(std::move(o)) {}
+  explicit OkxAdapter(ExchOpts o) : o_(std::move(o)), use_bbo_(o_.okx_channel != "tickers") {}
   const char* tag() const override { return "okx"; }
   std::string host() const override { return o_.ws_host.empty() ? "ws.okx.com" : o_.ws_host; }
   std::string port() const override { return "8443"; }
@@ -267,14 +285,20 @@ class OkxAdapter final : public ExchAdapter {
     return finish_universe(std::move(out));
   }
 
+  const char* channel() const { return use_bbo_.load() ? "bbo-tbt" : "tickers"; }
+
   std::vector<std::string> subscribe_msgs(const std::vector<std::string>& natives) const override {
     std::vector<std::string> msgs;
+    const std::string ch = channel();
+    fprintf(stderr, "[okx] channel %s\n", ch.c_str());
     for (size_t i = 0; i < natives.size(); i += 50) {
       size_t end = std::min(natives.size(), i + 50);
       std::string m = R"({"op":"subscribe","args":[)";
       for (size_t j = i; j < end; ++j) {
         if (j > i) m += ',';
-        m += R"({"channel":"tickers","instId":")";
+        m += R"({"channel":")";
+        m += ch;
+        m += R"(","instId":")";
         m += natives[j];
         m += "\"}";
       }
@@ -294,14 +318,46 @@ class OkxAdapter final : public ExchAdapter {
     if (ec || !jv.is_object()) return Parse::Bad;
     const auto& o = jv.as_object();
     if (const json::value* ev = jfind(o, "event")) {  // subscribe / error
-      if (jsv(*ev) == "error")
+      if (jsv(*ev) == "error") {
         fprintf(stderr, "[okx] pesan server: %.*s\n", (int)std::min<size_t>(n, 200), (const char*)p);
+        const std::string_view code = jfield(o, "code");
+        const bool about_bbo = std::string_view((const char*)p, n).find("bbo-tbt") != std::string_view::npos ||
+                               code == "60011" || code == "60018";
+        if (use_bbo_.load() && about_bbo) {
+          use_bbo_ = false;
+          fprintf(stderr, "[okx] bbo-tbt ditolak server, beralih ke tickers\n");
+          return Parse::Reconnect;
+        }
+      }
       return Parse::Ok;
     }
     const json::value* arg = jfind(o, "arg");
     const json::value* data = jfind(o, "data");
     if (!arg || !data || !data->is_array()) return Parse::Unknown;
-    if (jfield(arg->as_object(), "channel") != "tickers") return Parse::Unknown;
+    const json::object& ao = arg->as_object();
+    const std::string_view ch = jfield(ao, "channel");
+    if (ch == "bbo-tbt") {
+      const std::string_view inst = jfield(ao, "instId");
+      for (const auto& e : data->as_array()) {
+        const auto& d = e.as_object();
+        const json::value* asks = jfind(d, "asks");
+        const json::value* bids = jfind(d, "bids");
+        if (!asks || !bids || !asks->is_array() || !bids->is_array()) return Parse::Bad;
+        if (asks->as_array().empty() || bids->as_array().empty()) continue;  // sisi kosong: tidak ada quote
+        const auto& aa = asks->as_array()[0].as_array();
+        const auto& bb = bids->as_array()[0].as_array();
+        ExchUpdate u;
+        if (!parse_decimal_1e8(jsv(bb.at(0)), u.bid_px) || !parse_decimal_1e8(jsv(aa.at(0)), u.ask_px))
+          return Parse::Bad;
+        parse_qty_1e8_sat(jsv(bb.at(1)), u.bid_qty);
+        parse_qty_1e8_sat(jsv(aa.at(1)), u.ask_qty);
+        u.native = std::string(inst);
+        u.ev_us = ms_to_us(jfield(d, "ts"));
+        out.push_back(std::move(u));
+      }
+      return Parse::Ok;
+    }
+    if (ch != "tickers") return Parse::Unknown;
     for (const auto& e : data->as_array()) {
       const auto& d = e.as_object();
       ExchUpdate u;
@@ -310,17 +366,22 @@ class OkxAdapter final : public ExchAdapter {
       parse_qty_1e8_sat(jfield(d, "bidSz"), u.bid_qty);
       parse_qty_1e8_sat(jfield(d, "askSz"), u.ask_qty);
       u.native = std::string(jfield(d, "instId"));
-      std::string_view ts = jfield(d, "ts");
-      int64_t ms = 0;
-      for (char c : ts) { if (c < '0' || c > '9') { ms = 0; break; } ms = ms * 10 + (c - '0'); }
-      u.ev_us = ms * 1000;
+      u.ev_us = ms_to_us(jfield(d, "ts"));
       out.push_back(std::move(u));
     }
     return Parse::Ok;
   }
 
  private:
+  // "1700000000123" (ms) -> mikrodetik; 0 bila bukan angka.
+  static int64_t ms_to_us(std::string_view ts) {
+    int64_t ms = 0;
+    for (char c : ts) { if (c < '0' || c > '9') return 0; ms = ms * 10 + (c - '0'); }
+    return ms * 1000;
+  }
+
   ExchOpts o_;
+  mutable std::atomic<bool> use_bbo_;  // berubah ke false bila bbo-tbt ditolak
 };
 
 // ---------------------------------------------------------------- Bitget (SBE, books1)
@@ -471,7 +532,7 @@ class ExchConnection {
     for (size_t i = 0; i < quotes_.size(); ++i) {
       const Quote& q = quotes_[i];
       if (!q.valid) continue;
-      out.push_back(Tick{ts, sym_ids_[i], q.bid_px, q.ask_px, q.bid_qty, q.ask_qty});
+      out.push_back(Tick{ts, sym_ids_[i], quote_age_ms(ts, q.ev_us), q.bid_px, q.ask_px, q.bid_qty, q.ask_qty});
     }
   }
 
@@ -604,7 +665,10 @@ class ExchConnection {
       }
       int64_t now = steady_ms();
       last_rx_ = now;
-      on_frame(static_cast<const uint8_t*>(buf.data().data()), buf.size(), ws.got_binary());
+      if (on_frame(static_cast<const uint8_t*>(buf.data().data()), buf.size(), ws.got_binary())) {
+        fprintf(stderr, "[sbe] conn%d: adapter meminta subscribe ulang -> reconnect\n", id_);
+        break;
+      }
       if (ping_ms > 0 && now - last_ping >= ping_ms) {  // ping dari thread yang sama dengan read
         ws.text(true);
         ws.write(net::buffer(ping_msg), ec);
@@ -618,18 +682,20 @@ class ExchConnection {
     connected_ = false;
   }
 
-  void on_frame(const uint8_t* p, size_t n, bool binary) {
+  // true = koneksi harus diputus dan subscribe ulang.
+  bool on_frame(const uint8_t* p, size_t n, bool binary) {
     upd_.clear();
     ExchAdapter::Parse r;
     try {
       r = ad_.parse(p, n, binary, upd_);
     } catch (const std::exception&) {
       ++bad_;
-      return;
+      return false;
     }
-    if (r == ExchAdapter::Parse::Unknown) { ++unknown_; return; }
-    if (r == ExchAdapter::Parse::Bad) { ++bad_; return; }
-    if (upd_.empty()) return;
+    if (r == ExchAdapter::Parse::Reconnect) return true;
+    if (r == ExchAdapter::Parse::Unknown) { ++unknown_; return false; }
+    if (r == ExchAdapter::Parse::Bad) { ++bad_; return false; }
+    if (upd_.empty()) return false;
     const int64_t now_us = wall_us();
     std::lock_guard<std::mutex> lk(mu_);
     for (const ExchUpdate& u : upd_) {
@@ -643,6 +709,7 @@ class ExchConnection {
       uint64_t m = ++msgs_;
       if (u.ev_us > 0 && (m & 3) == 0 && lag_.size() < 16384) lag_.push_back(now_us - u.ev_us);
     }
+    return false;
   }
 
   int id_;
@@ -667,8 +734,8 @@ class ExchConnection {
 class ExchFeed : public Feed {
  public:
   ExchFeed(std::shared_ptr<ExchAdapter> ad, const std::vector<ExchInst>& insts,
-           const std::vector<int32_t>& ids, int connections)
-      : ad_(std::move(ad)), n_total_(insts.size()) {
+           const std::vector<int32_t>& ids, int connections, int sample_delay_ms)
+      : ad_(std::move(ad)), n_total_(insts.size()), delay_ns_((int64_t)sample_delay_ms * 1'000'000LL) {
     size_t per = std::max<size_t>(1, ad_->max_per_conn());
     size_t need = (insts.size() + per - 1) / per;
     size_t n = std::max<size_t>((size_t)std::max(connections, 1), need);
@@ -685,6 +752,7 @@ class ExchFeed : public Feed {
   }
 
   void run(TickQueue& q, std::atomic<bool>& stop) override {
+    fprintf(stderr, "[sbe] jeda snapshot %lld ms setelah batas detik\n", (long long)(delay_ns_ / 1'000'000));
     std::vector<Tick> buf;
     buf.reserve(n_total_ + 16);
     std::vector<uint64_t> prev_msgs(conns_.size(), 0);
@@ -704,7 +772,7 @@ class ExchFeed : public Feed {
 
       int64_t now = now_ns();
       int64_t T = now - now % kNsSec;
-      if (T > last_bucket && now >= T + kSampleDelayNs) {
+      if (T > last_bucket && now >= T + delay_ns_) {
         buf.clear();
         for (auto& c : conns_)
           if (c->alive(ms)) c->snapshot(buf, T);
@@ -729,7 +797,7 @@ class ExchFeed : public Feed {
         last_rep = ms;
       }
 
-      int64_t next = (T > last_bucket) ? T + kSampleDelayNs : T + kNsSec + kSampleDelayNs;
+      int64_t next = (T > last_bucket) ? T + delay_ns_ : T + kNsSec + delay_ns_;
       int64_t wait = next - now_ns();
       if (wait > 0)
         std::this_thread::sleep_for(std::chrono::nanoseconds(std::min<int64_t>(wait, 20'000'000)));
@@ -760,6 +828,7 @@ class ExchFeed : public Feed {
 
   std::shared_ptr<ExchAdapter> ad_;
   size_t n_total_;
+  int64_t delay_ns_;
   std::vector<std::unique_ptr<ExchConnection>> conns_;
 };
 

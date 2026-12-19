@@ -201,7 +201,7 @@ static void export_hour(duckdb::Connection& con, const std::string& db,
       const Shard& s = shards[k];
       const std::string file = (tmp / ("part-" + std::to_string(k) + ".parquet")).string();
       const std::string sql =
-          "COPY (SELECT t.ts, s.name AS symbol, t.bid_px, t.ask_px, t.bid_qty, t.ask_qty " +
+          "COPY (SELECT t.ts, s.name AS symbol, t.bid_px, t.ask_px, t.bid_qty, t.ask_qty, t.age_ms " +
           from + where +
           (bounded ? " AND s.name >= " + sql_quote(s.lo) + " AND s.name <= " + sql_quote(s.hi) : std::string()) +
           " ORDER BY s.name, t.ts) TO " + sql_quote(file) +
