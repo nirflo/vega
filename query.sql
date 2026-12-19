@@ -4,7 +4,7 @@ ATTACH 'hot.db' AS hot (TYPE sqlite, READ_ONLY);
 
 CREATE OR REPLACE VIEW ticks AS
 SELECT ts, symbol, bid_px, ask_px, bid_qty, ask_qty
-FROM read_parquet('parquet/date=*/hour=*/*.parquet')
+FROM read_parquet('parquet/date=*/**/*.parquet')
 WHERE ts < (SELECT v FROM hot.meta WHERE k='wm')
 UNION ALL
 SELECT t.ts, s.name, t.bid_px, t.ask_px, t.bid_qty, t.ask_qty
