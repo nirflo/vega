@@ -115,7 +115,7 @@ static void compact_day(duckdb::Connection& con, const std::string& out,
       char fn[32];
       snprintf(fn, sizeof fn, "day-%03zu.parquet", k);
       const std::string sql =
-          "COPY (SELECT ts, symbol, bid_px, ask_px, bid_qty, ask_qty FROM read_parquet(" + src +
+          "COPY (SELECT ts, symbol, bid_px, ask_px, bid_qty, ask_qty, age_ms FROM read_parquet(" + src +
           ") WHERE symbol >= " + sql_quote(shards[k].lo) + " AND symbol <= " + sql_quote(shards[k].hi) +
           " ORDER BY symbol, ts) TO " + sql_quote((tmp / fn).string()) +
           " (FORMAT parquet, COMPRESSION zstd, COMPRESSION_LEVEL 3, ROW_GROUP_SIZE 122880)";
