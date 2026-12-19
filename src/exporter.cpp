@@ -1,24 +1,3 @@
-// exporter: SQLite hot -> Parquet (per jam) lewat DuckDB, lalu maju-kan watermark & trim.
-//
-// Urutan (aman terhadap crash di titik mana pun):
-//  1. Jam [h0,h1) diekspor ke <out>/.tmp-export, dipecah jadi beberapa file (shard) menurut rentang
-//     nama simbol agar sort per file kecil. Lalu direktori jam diganti sekaligus (idempotent: tidak ada
-//     file shard yatim bila jumlah shard berubah antar percobaan).
-//  2. set watermark = h1  (transaksi kecil; view langsung ignore hot < wm)
-//  3. hapus baris hot < wm per potongan 60 detik
-//  Crash sebelum (2): jam diexport ulang. Crash di (3): sisa dibersihkan siklus berikut.
-//  4. retensi (opsional): hapus partisi Parquet date=YYYY-MM-DD yang lebih tua dari --keep-days.
-//
-//   --db PATH         hot DB SQLite (default hot.db)
-//   --out DIR         direktori Parquet (default data)
-//   --grace-sec N     toleransi data telat sebelum jam dianggap penuh (default 120)
-//   --loop-sec N      0 = sekali jalan; >0 = ulangi tiap N detik
-//   --keep-days N     simpan N tanggal UTC terakhir (termasuk hari ini); 0 = tanpa penghapusan (default)
-//   --mem-mb N        batas memori DuckDB dalam MB (default 2048)
-//   --threads N       jumlah thread DuckDB; 0 = bawaan DuckDB (default)
-//   --tmp-dir DIR     direktori file sementara DuckDB saat data melebihi batas memori
-//   --shard-rows N    0 = satu file per jam (default, seperti sebelumnya). N>0 = pecah jam menjadi beberapa file
-//                     ±N baris (per rentang nama simbol); makin kecil = puncak memori makin kecil, file makin banyak
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -37,6 +16,7 @@
 
 namespace fs = std::filesystem;
 static constexpr int64_t NS_HOUR = 3'600'000'000'000LL;
+static constexpr int64_t NS_DAY = 86'400'000'000'000LL;
 
 static int64_t now_ns() {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -53,9 +33,21 @@ static std::string sql_quote(const std::string& s) {
   return o;
 }
 
-// --- prune begin
-// Hapus partisi tanggal yang lebih tua dari keep_days (UTC, hari ini dihitung). Hanya menyentuh
-// direktori bernama persis date=YYYY-MM-DD langsung di bawah `out`; yang lain dibiarkan.
+static bool is_date_dir(const std::string& n) {
+  if (n.size() != 15 || n.compare(0, 5, "date=") != 0 || n[9] != '-' || n[12] != '-') return false;
+  for (size_t i = 5; i < n.size(); ++i)
+    if (i != 9 && i != 12 && (n[i] < '0' || n[i] > '9')) return false;
+  return true;
+}
+
+static int64_t day_start_ns(const std::string& n) {
+  struct tm tm{};
+  tm.tm_year = atoi(n.substr(5, 4).c_str()) - 1900;
+  tm.tm_mon = atoi(n.substr(10, 2).c_str()) - 1;
+  tm.tm_mday = atoi(n.substr(13, 2).c_str());
+  return (int64_t)timegm(&tm) * 1'000'000'000LL;
+}
+
 static void prune_old(const std::string& out, int keep_days, int64_t now) {
   if (keep_days <= 0 || !fs::is_directory(out)) return;
   time_t cut_sec = (time_t)(now / 1'000'000'000LL) - (time_t)(keep_days - 1) * 86400;
@@ -66,17 +58,94 @@ static void prune_old(const std::string& out, int keep_days, int64_t now) {
   for (const auto& e : fs::directory_iterator(out)) {
     if (!e.is_directory()) continue;
     const std::string n = e.path().filename().string();
-    bool ok = n.size() == 15 && n.compare(0, 5, "date=") == 0 && n[9] == '-' && n[12] == '-';
-    for (size_t i = 5; ok && i < n.size(); ++i)
-      if (i != 9 && i != 12 && (n[i] < '0' || n[i] > '9')) ok = false;
-    if (!ok || n >= cut) continue;
+    if (!is_date_dir(n) || n >= cut) continue;
     std::error_code ec;
     auto removed = fs::remove_all(e.path(), ec);
     if (ec) fprintf(stderr, "retensi: gagal menghapus %s: %s\n", n.c_str(), ec.message().c_str());
     else fprintf(stderr, "retensi: dihapus %s (%ju berkas/direktori)\n", n.c_str(), (uintmax_t)removed);
   }
 }
-// --- prune end
+
+static bool has_hours(const fs::path& d) {
+  for (const auto& e : fs::directory_iterator(d))
+    if (e.is_directory() && e.path().filename().string().rfind("hour=", 0) == 0) return true;
+  return false;
+}
+
+static void recover_compact(const std::string& out) {
+  std::error_code ec;
+  fs::remove_all(fs::path(out) / ".tmp-compact", ec);
+  if (!fs::is_directory(out)) return;
+  std::vector<fs::path> olds;
+  for (const auto& e : fs::directory_iterator(out))
+    if (e.is_directory() && e.path().filename().string().rfind(".old-compact-", 0) == 0)
+      olds.push_back(e.path());
+  for (const auto& p : olds) {
+    const fs::path dir = fs::path(out) / p.filename().string().substr(13);
+    if (fs::exists(dir)) fs::remove_all(p, ec);
+    else fs::rename(p, dir);
+  }
+}
+
+static void compact_day(duckdb::Connection& con, const std::string& out,
+                        const std::string& name, int64_t target_rows) {
+  const auto t_begin = std::chrono::steady_clock::now();
+  const fs::path dir = fs::path(out) / name;
+  const std::string src = sql_quote((dir / "hour=*" / "*.parquet").string());
+
+  auto g = con.Query("SELECT symbol, count(*) FROM read_parquet(" + src +
+                     ") GROUP BY symbol ORDER BY symbol");
+  if (g->HasError()) throw std::runtime_error(g->GetError());
+  std::vector<std::pair<std::string, int64_t>> per_symbol;
+  int64_t total = 0;
+  for (duckdb::idx_t i = 0; i < g->RowCount(); ++i) {
+    const int64_t c = g->GetValue(1, i).GetValue<int64_t>();
+    per_symbol.emplace_back(g->GetValue(0, i).ToString(), c);
+    total += c;
+  }
+  if (per_symbol.empty()) return;
+  const auto shards = plan_shards(per_symbol, target_rows);
+
+  const fs::path tmp = fs::path(out) / ".tmp-compact";
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp);
+  try {
+    for (size_t k = 0; k < shards.size(); ++k) {
+      char fn[32];
+      snprintf(fn, sizeof fn, "day-%03zu.parquet", k);
+      const std::string sql =
+          "COPY (SELECT ts, symbol, bid_px, ask_px, bid_qty, ask_qty FROM read_parquet(" + src +
+          ") WHERE symbol >= " + sql_quote(shards[k].lo) + " AND symbol <= " + sql_quote(shards[k].hi) +
+          " ORDER BY symbol, ts) TO " + sql_quote((tmp / fn).string()) +
+          " (FORMAT parquet, COMPRESSION zstd, COMPRESSION_LEVEL 3, ROW_GROUP_SIZE 122880)";
+      auto r = con.Query(sql);
+      if (r->HasError()) throw std::runtime_error(r->GetError());
+    }
+    auto v = con.Query("SELECT count(*) FROM read_parquet(" +
+                       sql_quote((tmp / "day-*.parquet").string()) + ")");
+    if (v->HasError()) throw std::runtime_error(v->GetError());
+    const int64_t merged = v->GetValue(0, 0).GetValue<int64_t>();
+    if (merged != total)
+      throw std::runtime_error("verifikasi gagal sumber=" + std::to_string(total) +
+                               " gabungan=" + std::to_string(merged));
+  } catch (...) {
+    fs::remove_all(tmp, ec);
+    throw;
+  }
+
+  const fs::path old = fs::path(out) / (".old-compact-" + name);
+  fs::remove_all(old, ec);
+  fs::rename(dir, old);
+  fs::rename(tmp, dir);
+  fs::remove_all(old, ec);
+
+  uintmax_t bytes = 0;
+  for (const auto& e : fs::directory_iterator(dir)) bytes += e.file_size();
+  const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_begin).count();
+  fprintf(stderr, "compacted %s: %zu file, %lld baris, %ju bytes, %.1f detik\n",
+          dir.c_str(), shards.size(), (long long)total, bytes, secs);
+}
 
 static void export_hour(duckdb::Connection& con, const std::string& db,
                         const std::string& out, int64_t h0, int64_t shard_rows) {
@@ -98,17 +167,17 @@ static void export_hour(duckdb::Connection& con, const std::string& db,
 
   const bool bounded = shard_rows > 0;
   std::vector<Shard> shards;
-  if (!bounded) {  // satu file per jam: cukup tahu apakah jamnya kosong
+  if (!bounded) {
     auto c = con.Query("SELECT count(*) FROM hot.ticks t " + where);
     if (c->HasError()) throw std::runtime_error(c->GetError());
     Shard one;
     one.rows = c->GetValue(0, 0).GetValue<int64_t>();
-    if (one.rows == 0) {  // jam tanpa data: tidak membuat file Parquet kosong
+    if (one.rows == 0) {
       fprintf(stderr, "kosong, dilewati: %s\n", dir);
       return;
     }
     shards.push_back(one);
-  } else {  // lintasan ringan: baris per simbol (±1400 hasil) untuk membagi shard
+  } else {
     auto g = con.Query("SELECT s.name, count(*) " + from + where + " GROUP BY s.name ORDER BY s.name");
     if (g->HasError()) throw std::runtime_error(g->GetError());
     std::vector<std::pair<std::string, int64_t>> per_symbol;
@@ -122,7 +191,7 @@ static void export_hour(duckdb::Connection& con, const std::string& db,
     shards = plan_shards(per_symbol, shard_rows);
   }
 
-  const fs::path tmp = fs::path(out) / ".tmp-export";  // titik: tidak ikut glob date=*/hour=*
+  const fs::path tmp = fs::path(out) / ".tmp-export";
   std::error_code ec;
   fs::remove_all(tmp, ec);
   fs::create_directories(tmp);
@@ -146,13 +215,12 @@ static void export_hour(duckdb::Connection& con, const std::string& db,
     throw;
   }
 
-  // Ganti seluruh isi jam itu sekaligus.
   const fs::path fin = fs::path(out) / dir;
   const fs::path old = fs::path(out) / ".old-export";
   fs::remove_all(old, ec);
   fs::create_directories(fin.parent_path());
   if (fs::exists(fin)) fs::rename(fin, old);
-  fs::rename(tmp, fin);  // atomik di filesystem yang sama
+  fs::rename(tmp, fin);
   fs::remove_all(old, ec);
 
   uintmax_t bytes = 0;
@@ -164,9 +232,10 @@ static void export_hour(duckdb::Connection& con, const std::string& db,
 
 int main(int argc, char** argv) {
   std::string db = "hot.db", out = "data", tmp_dir;
-  int grace = 120, loop = 0, keep_days = 0;  // grace: toleransi data telat (detik); loop 0 = sekali jalan
-  int mem_mb = 2048, threads = 0;            // threads 0 = bawaan DuckDB
-  long long shard_rows = 0;
+  int grace = 120, loop = 0, keep_days = 0;
+  int mem_mb = 2048, threads = 0;
+  long long shard_rows = 0, compact_rows = 10'000'000;
+  bool compact = false;
   for (int i = 1; i < argc; ++i) {
     if (!strcmp(argv[i], "--db") && i + 1 < argc) db = argv[++i];
     else if (!strcmp(argv[i], "--out") && i + 1 < argc) out = argv[++i];
@@ -177,9 +246,11 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--threads") && i + 1 < argc) threads = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--tmp-dir") && i + 1 < argc) tmp_dir = argv[++i];
     else if (!strcmp(argv[i], "--shard-rows") && i + 1 < argc) shard_rows = atoll(argv[++i]);
+    else if (!strcmp(argv[i], "--compact-rows") && i + 1 < argc) compact_rows = atoll(argv[++i]);
+    else if (!strcmp(argv[i], "--compact-day")) compact = true;
   }
   try {
-    {  // sisa percobaan yang terputus; jamnya diexport ulang karena watermark belum maju
+    if (!compact) {
       std::error_code ec;
       fs::remove_all(fs::path(out) / ".tmp-export", ec);
       fs::remove_all(fs::path(out) / ".old-export", ec);
@@ -199,20 +270,46 @@ int main(int argc, char** argv) {
     run("INSTALL sqlite; LOAD sqlite;");
 
     HotStore hot(db);
+
+    if (compact) {
+      recover_compact(out);
+      const int64_t wm = hot.watermark();
+      int64_t today = now_ns();
+      today -= today % NS_DAY;
+      std::vector<std::string> names;
+      if (fs::is_directory(out))
+        for (const auto& e : fs::directory_iterator(out)) {
+          const std::string n = e.path().filename().string();
+          if (e.is_directory() && is_date_dir(n)) names.push_back(n);
+        }
+      std::sort(names.begin(), names.end());
+      int failed = 0;
+      for (const auto& n : names) {
+        const int64_t s = day_start_ns(n);
+        if (s + NS_DAY > today || s + NS_DAY > wm) continue;
+        if (!has_hours(fs::path(out) / n)) continue;
+        try {
+          compact_day(con, out, n, (int64_t)compact_rows);
+        } catch (const std::exception& e) {
+          fprintf(stderr, "gagal memadatkan %s: %s\n", n.c_str(), e.what());
+          ++failed;
+        }
+      }
+      return failed ? 1 : 0;
+    }
+
     do {
       int64_t wm = hot.watermark();
-      int64_t lo = hot.min_ts();  // 0 = tabel kosong
+      int64_t lo = hot.min_ts();
       if (wm && lo && lo < wm) {
-        hot.delete_range(lo, wm);  // bersihkan sisa crash sebelumnya
+        hot.delete_range(lo, wm);
         lo = hot.min_ts();
       }
-      // Mulai dari data tertua yang masih ada, tidak lebih awal dari watermark.
-      // Tabel kosong: tidak ada yang diekspor.
       int64_t start = lo ? std::max(wm, lo) : 0;
       if (start) {
         start -= start % NS_HOUR;
         int64_t limit = now_ns() - (int64_t)grace * 1'000'000'000LL;
-        limit -= limit % NS_HOUR;  // hanya jam yang sudah penuh + lewat grace
+        limit -= limit % NS_HOUR;
         for (int64_t h0 = start; h0 + NS_HOUR <= limit; h0 += NS_HOUR) {
           export_hour(con, db, out, h0, shard_rows);
           hot.set_watermark(h0 + NS_HOUR);
