@@ -2,8 +2,10 @@
 
 Collector kuotasi best bid/ask multi-bursa berlatensi rendah, ditulis dalam C++20.
 Vega merekam kuotasi spot dari Binance, Bybit, OKX, dan Bitget sebagai snapshot per detik,
-menyiarkannya ke model lewat TCP lokal, menyimpannya ke SQLite (tier panas), lalu mengarsipkannya
-per jam ke Parquet lewat DuckDB (tier dingin).
+menyiarkannya ke model lewat TCP lokal, menyimpannya ke SQLite (tier panas), mengarsipkannya
+per jam ke Parquet lewat DuckDB (tier dingin), lalu memadatkan partisi jam menjadi file harian.
+
+Dokumentasi operasional (prosedur, reset data, pemecahan masalah) ada di [docs/OPERATIONS.md](docs/OPERATIONS.md).
 
 ## Fitur
 
@@ -13,6 +15,7 @@ per jam ke Parquet lewat DuckDB (tier dingin).
 - **Deteksi gap.** Detik yang terlewat, termasuk downtime saat restart, dicatat ke tabel `gaps`.
 - **Tier panas-dingin.** SQLite (WAL) untuk data terbaru, Parquet (zstd) per jam untuk arsip, dan satu view DuckDB yang menyatukan keduanya.
 - **Ekspor tahan crash.** Urutan tulis-rename-watermark-hapus aman diulang di titik mana pun.
+- **Pemadatan harian.** Partisi `hour=HH` dari hari UTC yang sudah lengkap digabung menjadi beberapa file `day-NNN.parquet` setelah jumlah barisnya diverifikasi.
 - **Berjalan sebagai service systemd native** dengan hardening, batas memori, dan timer ekspor per jam.
 - **Alat ukur terpisah** untuk latency, kesehatan data, jam sistem, dan memori.
 
@@ -27,7 +30,11 @@ per jam ke Parquet lewat DuckDB (tier dingin).
                                                                                                 |
                                                           vega-export (tiap jam, via DuckDB) <--+
                                                                       |
-                                                       parquet/date=YYYY-MM-DD/hour=HH/part-0.parquet
+                                                       parquet/date=YYYY-MM-DD/hour=HH/part-*.parquet
+                                                                      |
+                                              vega-compact (harian, exporter --compact-day)
+                                                                      |
+                                                       parquet/date=YYYY-MM-DD/day-NNN.parquet
 ```
 
 Publisher mengirim bucket begitu barisnya lengkap, atau antrean diam 10 ms, atau paling lambat 1 detik.
@@ -61,7 +68,9 @@ struct Tick {
 **Parquet**
 
 Kolom `ts, symbol, bid_px, ask_px, bid_qty, ask_qty`, diurutkan menurut `symbol, ts`, kompresi zstd level 3,
-satu file per jam di `parquet/date=YYYY-MM-DD/hour=HH/part-0.parquet` (UTC).
+UTC. Hari berjalan dan hari yang belum dipadatkan berbentuk
+`parquet/date=YYYY-MM-DD/hour=HH/part-N.parquet` (dipecah per rentang simbol menurut `--shard-rows`).
+Hari yang sudah dipadatkan berbentuk `parquet/date=YYYY-MM-DD/day-NNN.parquet` tanpa folder `hour=`.
 
 ## Persyaratan
 
@@ -128,7 +137,8 @@ Tata letak `data/`:
 data/
   binance/  bybit/  okx/  bitget/
     hot.db                          (+ hot.db-wal, hot.db-shm)
-    parquet/date=YYYY-MM-DD/hour=HH/part-0.parquet
+    parquet/date=YYYY-MM-DD/hour=HH/part-N.parquet   (hari berjalan)
+    parquet/date=YYYY-MM-DD/day-NNN.parquet          (hari yang sudah dipadatkan)
   reports/                          laporan latency_*.txt dan soak_*.txt
   tmp/duck/                         file sementara DuckDB
   .duckdb/                          extension DuckDB
@@ -139,8 +149,22 @@ data/
 | Unit | Keterangan |
 |---|---|
 | `vega-collector@<bursa>.service` | `Restart=always`, `MemoryMax=400M`, `LimitNOFILE=4096`, `OOMScoreAdjust=-300` |
-| `vega-export@<bursa>.service` | oneshot, `MemoryMax=700M`, prioritas I/O idle, dibungkus `flock` supaya ekspor antar bursa berjalan bergantian |
-| `vega-export@<bursa>.timer` | `OnCalendar=*:05`, `Persistent=true` |
+| `vega-export@<bursa>.service` | oneshot, `MemoryMax=1500M`, `TimeoutStartSec=3h`, dibungkus `flock` pada `data/.export.lock` supaya ekspor dan pemadatan tidak pernah berjalan bersamaan |
+| `vega-export@<bursa>.timer` | tiap jam, menit dibedakan per bursa (stagger) |
+| `vega-compact@<bursa>.service` | oneshot, memanggil `exporter --compact-day`, memakai `EXPORT_ARGS` yang sama, `flock` yang sama, `MemoryMax=1500M` |
+| `vega-compact@<bursa>.timer` | harian, `Persistent=true` |
+
+Jadwal (UTC):
+
+| Bursa | Ekspor tiap jam, menit ke | Pemadatan harian |
+|---|---|---|
+| binance | :05 | 03:00 |
+| bybit | :20 | 03:30 |
+| okx | :30 | 04:00 |
+| bitget | :40 | 04:30 |
+
+Jadwal ekspor dipasang oleh `tools/install-overrides.sh --enable` dari `deploy/systemd/` (`hourly.conf` dan `stagger.conf`).
+Unit dan timer `vega-compact@` belum dipasang oleh installer. Cara memasangnya ada di [docs/OPERATIONS.md](docs/OPERATIONS.md#memasang-unit-pemadatan).
 
 Semua unit memakai `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome=read-only`, `PrivateTmp`, dan `PrivateDevices`.
 Hanya folder `data` yang bisa ditulis. Journal dibatasi 200 MB dan 14 hari.
@@ -195,8 +219,12 @@ Ekspor mengubah data dari panas ke dingin, bukan menyalin, jadi `hot.db` hanya m
 | `--mem-mb N` | batas memori DuckDB | 2048 |
 | `--threads N` | thread DuckDB. 0 = bawaan DuckDB | 0 |
 | `--tmp-dir DIR` | file sementara DuckDB saat melebihi batas memori | |
+| `--shard-rows N` | 0 = satu file per jam. N lebih dari 0 = pecah jam menjadi beberapa file sekitar N baris per rentang simbol. Makin kecil, puncak memori makin kecil dan file makin banyak | 0 |
+| `--compact-day` | mode pemadatan: gabungkan partisi `hour=` hari yang sudah lengkap menjadi `day-NNN.parquet`, lalu keluar | mati |
+| `--compact-rows N` | target baris per file hasil pemadatan | 10000000 |
 
-Konfigurasi terpasang memakai `--keep-days 7 --mem-mb 300 --threads 1`.
+Konfigurasi terpasang (`EXPORT_ARGS` di `/etc/vega/<bursa>.env`) memakai `--keep-days 0 --mem-mb 800 --threads 2 --shard-rows 1000000`.
+`--keep-days` menghapus **partisi Parquet** yang lebih tua dari N hari, bukan baris di `hot.db`. Pembersihan `hot.db` dikerjakan exporter sendiri setelah tiap jam berhasil diekspor.
 Ekspor manual satu bursa:
 
 ```bash
@@ -204,10 +232,29 @@ sudo systemctl start vega-export@bybit.service
 journalctl -u vega-export@bybit -n 30 --no-pager
 ```
 
+## Pemadatan harian
+
+Mode `exporter --compact-day` menggabungkan semua partisi `hour=HH` satu hari menjadi beberapa file `day-NNN.parquet`
+(rentang simbol berurutan, sekitar `--compact-rows` baris per file). Jumlah file turun dari ratusan per hari menjadi sekitar sepuluh.
+
+Aturan:
+
+1. Hanya hari UTC yang sudah lewat dan yang watermark-nya sudah melewati awal hari berikutnya.
+2. File gabungan ditulis ke `.tmp-compact`, lalu jumlah barisnya harus sama persis dengan jumlah baris semua `hour=` hari itu. Bila beda, hari itu dilewati, `hour=` dibiarkan, dan exit code 1.
+3. Penukaran lewat `.old-compact-date=...`. Bila crash di tengah, run berikutnya memulihkan folder lama.
+4. Memakai `flock` yang sama dengan ekspor jam, jadi keduanya bergantian.
+
+Mode ini tidak menghapus apa pun selain folder `hour=` yang sudah terverifikasi, dan tidak menjalankan `--keep-days`.
+
+```bash
+sudo systemctl start vega-compact@bybit.service
+journalctl -u vega-compact@bybit --since today --no-pager | grep -E 'compacted|gagal|fatal'
+```
+
 ## Query data
 
 `query.sql` membuat view `ticks` yang menggabungkan Parquet (di bawah watermark) dan SQLite (di atasnya),
-sehingga hasilnya utuh dan tanpa duplikat. Jalankan dari dalam folder bursa:
+sehingga hasilnya utuh dan tanpa duplikat. Glob Parquet-nya `date=*/**/*.parquet`, jadi hari yang sudah dipadatkan (`day-*.parquet`) dan hari berjalan (`hour=*`) sama-sama terbaca. Selama pemadatan satu hari sedang menukar folder, hari itu bisa terbaca dua kali sesaat. Jalankan dari dalam folder bursa:
 
 ```bash
 cd ~/vega/data/bybit
@@ -314,6 +361,16 @@ sudo systemctl restart vega-collector@binance vega-collector@bybit vega-collecto
 
 Restart menghasilkan satu baris `GAP` untuk lamanya downtime. Itu perilaku yang diharapkan.
 
+Binary `exporter` yang sedang dipakai ditimpa lewat file sementara supaya tidak kena "text file busy":
+
+```bash
+sudo install -m 755 build/exporter /opt/vega/bin/exporter.new
+sudo mv -f /opt/vega/bin/exporter.new /opt/vega/bin/exporter
+sudo restorecon -F /opt/vega/bin/exporter
+```
+
+Prosedur lengkap (cek kesehatan, reset total, pemulihan) ada di [docs/OPERATIONS.md](docs/OPERATIONS.md).
+
 Baris log yang perlu dikenali:
 
 | Log | Arti |
@@ -348,6 +405,7 @@ Angka ini gambaran, bukan jaminan.
 ## Isu yang diketahui
 
 - Pengukuran 7 Desember 2026 menunjukkan `lag_med` event Binance mencapai puluhan detik, sedangkan bursa lain 40 sampai 200 ms. Jam sistem sudah dipastikan sinkron. Penyebabnya (antrean baca atau jalur jaringan) belum diselesaikan.
+- Ekspor jam bitget pada 19 Desember 2026 tercatat 574 detik untuk 3,2 juta baris, dengan memori puncak 1,4 GB dan swap 775 MB. Sebelumnya 5,3 juta baris selesai dalam 54 detik dan 870 MB. Penyebabnya belum dipastikan. Pantau `memory peak` dan `swap` di journal `vega-export@*`. Bila berulang, turunkan `--shard-rows` atau `--mem-mb`.
 - Exporter menulis file Parquet kosong (sekitar 171 byte) untuk jam tanpa data. File itu aman diabaikan atau dihapus.
 
 ## Struktur repositori
@@ -356,6 +414,8 @@ Angka ini gambaran, bukan jaminan.
 vega/
   CMakeLists.txt
   query.sql
+  docs/                 OPERATIONS.md (prosedur operasional)
+  deploy/systemd/       override timer dan batas unit ekspor
   src/                  collector, exporter, feed, penyimpanan, alat ukur C++
   tools/                skrip pemasangan dan pengukuran
   third_party/duckdb/   libduckdb.so dan duckdb.hpp (tidak di-commit)
@@ -371,7 +431,8 @@ Kode sumber utama:
 | `feed.hpp`, `spsc_queue.hpp`, `types.hpp` | antarmuka feed dan simulator, antrean tanpa lock, struktur `Tick` |
 | `hot_store.hpp` | tier panas SQLite |
 | `live_server.hpp` | siaran TCP lokal |
-| `exporter.cpp` | ekspor Parquet, watermark, dan retensi |
+| `exporter.cpp` | ekspor Parquet, watermark, pemadatan harian, dan retensi |
+| `shard_plan.hpp` | pembagi rentang simbol untuk shard ekspor dan pemadatan |
 
 ## Keamanan
 
