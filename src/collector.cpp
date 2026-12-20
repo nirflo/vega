@@ -53,7 +53,7 @@ static constexpr int kSettleMs = 10;
 static constexpr int kIdleUs = 200;
 // Peringatan bila thread DB tertinggal sebanyak ini (kelipatannya) bucket.
 static constexpr size_t kBacklogWarn = 10;
-// Pompa event: kuras antrean koneksi; flush ke siaran dan thread DB tiap kEvFlushMs atau kEvBatch baris.
+// Pompa event: siaran live dikirim tiap putaran kuras (tanpa menunggu); batch ke thread DB tiap kEvFlushMs atau kEvBatch baris.
 static constexpr int kEvFlushMs = 50;
 static constexpr size_t kEvBatch = 2048;
 static constexpr int kEvIdleUs = 500;
@@ -316,10 +316,11 @@ int main(int argc, char** argv) {
         std::vector<uint64_t> last_drop(src.size(), 0);
         std::vector<Event> eb;
         eb.reserve(kEvBatch + 64);
+        std::vector<Event> lv;  // jalur live: dikirim di akhir tiap putaran kuras
+        lv.reserve(1024);
         auto last_flush = std::chrono::steady_clock::now();
         auto flush = [&] {
           if (eb.empty()) return;
-          if (evlive) evlive->publish_events(eb.data(), eb.size());
           {
             std::lock_guard<std::mutex> lk(job_mu);
             jobs.push_back(Job{{}, std::move(eb)});
@@ -337,6 +338,7 @@ int main(int argc, char** argv) {
             Event e;
             while (src[i].q->pop(e)) {
               eb.push_back(e);
+              if (evlive) lv.push_back(e);
               got = true;
               if (eb.size() >= kEvBatch) flush();
             }
@@ -344,9 +346,15 @@ int main(int argc, char** argv) {
             if (d > last_drop[i]) {
               fprintf(stderr, "WARN antrean event koneksi %zu penuh: %llu event terbuang\n", i,
                       (unsigned long long)(d - last_drop[i]));
-              eb.push_back(Event{0, wall_us_now(), -1, ev_flags(kEvDropped, (int)i), (int64_t)(d - last_drop[i]), 0, 0, 0});
+              const Event de{0, wall_us_now(), -1, ev_flags(kEvDropped, (int)i), (int64_t)(d - last_drop[i]), 0, 0, 0};
+              eb.push_back(de);
+              if (evlive) lv.push_back(de);
               last_drop[i] = d;
             }
+          }
+          if (evlive && !lv.empty()) {
+            evlive->publish_events(lv.data(), lv.size());
+            lv.clear();
           }
           if (!eb.empty() && (done || std::chrono::steady_clock::now() - last_flush >= std::chrono::milliseconds(kEvFlushMs)))
             flush();
