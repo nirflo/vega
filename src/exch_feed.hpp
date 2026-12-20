@@ -1,10 +1,8 @@
 #pragma once
 // ExchFeed: feed spot generik untuk bursa selain Binance (Bybit JSON, OKX JSON, Bitget SBE).
 //
-// Pola sama dengan BinanceSbeFeed: tiap koneksi = 1 thread (Beast blocking) yang hanya menyimpan
-// quote terakhir per simbol; thread yang memanggil run() adalah satu-satunya producer SPSC dan
-// mengambil snapshot tiap detik pada T + jeda snapshot (--sample-delay-ms). Collector, siaran TCP, dan SQLite
-// hanya bertambah kolom age_ms.
+// Pola sama dengan BinanceSbeFeed: tiap koneksi = 1 thread (Beast blocking) yang mengubah setiap
+// perubahan best bid/ask menjadi satu Event di antrean SPSC miliknya (thread koneksi = satu-satunya producer).
 //
 // Yang khas per bursa hanya adapter (kelas turunan ExchAdapter):
 //   1. universe(): simbol yang sedang aktif diperdagangkan + quote awal (seed) dari REST
@@ -54,20 +52,10 @@ struct ExchOpts {
   std::string okx_channel = "bbo-tbt";  // OKX: bbo-tbt (10 ms) atau tickers (100 ms)
 };
 
-// Jeda snapshot bawaan per bursa (ms), dipilih dari lag terukur: median 4-5 ms (Binance), 7-10 ms (Bybit),
-// p99 sekitar 5 dan 13 ms. OKX tickers dan Bitget memakai 30 ms karena sebarannya lebih lebar.
-// Catatan: mengubah jeda mengubah arti data tersimpan; kolom age_ms mencatat umur quote sebenarnya.
-inline int default_sample_delay_ms(const std::string& kind, const std::string& okx_channel) {
-  if (kind == "binance") return 15;
-  if (kind == "bybit") return 20;
-  if (kind == "okx") return okx_channel == "tickers" ? 30 : 20;
-  return 30;
-}
-
 struct ExchInst {
   std::string native;  // nama untuk subscribe dan pencocokan pesan
   std::string name;    // nama di tabel symbols (tanpa pemisah), mis. BTCUSDT
-  Quote seed;          // quote awal dari REST; hanya instrumen dengan seed valid yang dipakai
+  Quote seed;          // quote awal dari REST; hanya dipakai untuk menyaring instrumen (buku kosong dibuang), tidak disimpan
 };
 
 struct ExchUpdate {
@@ -507,13 +495,12 @@ class ExchConnection {
     double lag_med_ms = 0, lag_p99_ms = 0;
   };
 
-  ExchConnection(int id, const ExchAdapter& ad, std::vector<ExchInst> insts, std::vector<int32_t> sym_ids)
-      : id_(id), ad_(ad), sym_ids_(std::move(sym_ids)), quotes_(insts.size()) {
+  ExchConnection(int id, const ExchAdapter& ad, std::vector<ExchInst> insts, std::vector<int32_t> sym_ids,
+                 int keyframe_sec)
+      : id_(id), ad_(ad), sym_ids_(std::move(sym_ids)), quotes_(insts.size()),
+        kf_us_((int64_t)keyframe_sec * 1'000'000LL), evq_(std::make_unique<EventQueue>()) {
     natives_.reserve(insts.size());
-    for (size_t i = 0; i < insts.size(); ++i) {
-      natives_.push_back(std::move(insts[i].native));
-      quotes_[i] = insts[i].seed;
-    }
+    for (size_t i = 0; i < insts.size(); ++i) natives_.push_back(std::move(insts[i].native));
     index_.reserve(natives_.size() * 2);
     for (size_t i = 0; i < natives_.size(); ++i) index_.emplace(std::string_view(natives_[i]), i);
     lag_.reserve(16384);
@@ -525,20 +512,7 @@ class ExchConnection {
   void request_stop() { stop_ = true; interrupt(); }
   void join() { if (th_.joinable()) th_.join(); }
 
-  bool alive(int64_t now_ms) const { return connected_.load() && now_ms - last_rx_.load() < kAliveMs; }
-
-  // Mode event. Harus dipanggil sebelum start().
-  void enable_events() { evq_ = std::make_unique<EventQueue>(); }
   EventSource event_source() { return EventSource{evq_.get(), &ev_drop_}; }
-
-  void snapshot(std::vector<Tick>& out, int64_t ts) {
-    std::lock_guard<std::mutex> lk(mu_);
-    for (size_t i = 0; i < quotes_.size(); ++i) {
-      const Quote& q = quotes_[i];
-      if (!q.valid) continue;
-      out.push_back(Tick{ts, sym_ids_[i], quote_age_ms(ts, q.ev_us), q.bid_px, q.ask_px, q.bid_qty, q.ask_qty});
-    }
-  }
 
   // Koneksi macet (tidak ada frame) -> putus paksa.
   void watchdog(int64_t now_ms) {
@@ -611,9 +585,20 @@ class ExchConnection {
     }
   }
 
-  // Event kontrol. Hanya dipanggil dari thread koneksi (producer tunggal antrean event).
+  // Hanya dipanggil dari thread koneksi (producer tunggal antrean event). Tidak pernah memblokir.
   void push_event(const Event& e) {
-    if (evq_ && !evq_->push(e)) ev_drop_.fetch_add(1, std::memory_order_relaxed);
+    if (!evq_->push(e)) ev_drop_.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  // Tulis keadaan terakhir semua simbol yang pernah menerima update. Dipanggil dengan mu_ dipegang,
+  // sebelum event yang sedang diproses, sehingga urutan antrean tetap konsisten.
+  void emit_keyframes(int64_t now_us) {
+    kf_slot_ = now_us / kf_us_;
+    for (size_t i = 0; i < quotes_.size(); ++i) {
+      const Quote& q = quotes_[i];
+      if (!q.valid) continue;
+      push_event(Event{q.ev_us, now_us, sym_ids_[i], kEvKeyframe, q.bid_px, q.ask_px, q.bid_qty, q.ask_qty});
+    }
   }
   void emit_up() {
     {
@@ -722,12 +707,13 @@ class ExchConnection {
     if (upd_.empty()) return false;
     const int64_t now_us = wall_us();
     std::lock_guard<std::mutex> lk(mu_);
+    if (kf_us_ > 0 && now_us / kf_us_ != kf_slot_) emit_keyframes(now_us);
     for (const ExchUpdate& u : upd_) {
       if (u.bid_px <= 0 || u.ask_px <= 0) continue;  // sisi kosong: pertahankan quote terakhir
       auto it = index_.find(std::string_view(u.native));
       if (it == index_.end()) { ++unknown_; continue; }
       Quote& q = quotes_[it->second];
-      if (evq_ && quote_changed(q, u.bid_px, u.ask_px, u.bid_qty, u.ask_qty))
+      if (quote_changed(q, u.bid_px, u.ask_px, u.bid_qty, u.ask_qty))
         push_event(Event{u.ev_us, now_us, sym_ids_[it->second], kEvQuote, u.bid_px, u.ask_px, u.bid_qty, u.ask_qty});
       q.bid_px = u.bid_px; q.ask_px = u.ask_px;
       q.bid_qty = u.bid_qty; q.ask_qty = u.ask_qty;
@@ -754,7 +740,9 @@ class ExchConnection {
   std::atomic<bool> connected_{false};
   std::atomic<int64_t> last_rx_{0};
   std::atomic<uint64_t> msgs_{0}, bad_{0}, unknown_{0}, reconnects_{0};
-  std::unique_ptr<EventQueue> evq_;            // null bila mode event mati
+  int64_t kf_us_;                              // interval keyframe (mikrodetik); 0 = mati
+  int64_t kf_slot_ = -1;                       // slot keyframe terakhir (epoch / kf_us_); dijaga mu_
+  std::unique_ptr<EventQueue> evq_;
   std::atomic<uint64_t> ev_drop_{0};
   bool up_emitted_ = false;                    // thread koneksi saja
 };
@@ -763,8 +751,8 @@ class ExchConnection {
 class ExchFeed : public Feed {
  public:
   ExchFeed(std::shared_ptr<ExchAdapter> ad, const std::vector<ExchInst>& insts,
-           const std::vector<int32_t>& ids, int connections, int sample_delay_ms)
-      : ad_(std::move(ad)), n_total_(insts.size()), delay_ns_((int64_t)sample_delay_ms * 1'000'000LL) {
+           const std::vector<int32_t>& ids, int connections, int keyframe_sec)
+      : ad_(std::move(ad)), n_total_(insts.size()) {
     size_t per = std::max<size_t>(1, ad_->max_per_conn());
     size_t need = (insts.size() + per - 1) / per;
     size_t n = std::max<size_t>((size_t)std::max(connections, 1), need);
@@ -776,56 +764,31 @@ class ExchFeed : public Feed {
       id[i % n].push_back(ids[i]);
     }
     for (size_t k = 0; k < n; ++k)
-      conns_.push_back(std::make_unique<ExchConnection>((int)k, *ad_, std::move(ins[k]), std::move(id[k])));
+      conns_.push_back(
+          std::make_unique<ExchConnection>((int)k, *ad_, std::move(ins[k]), std::move(id[k]), keyframe_sec));
     fprintf(stderr, "[sbe] %s: %zu simbol dibagi ke %zu koneksi\n", ad_->tag(), n_total_, n);
   }
 
-  void enable_events() override {
-    for (auto& c : conns_) c->enable_events();
-  }
   std::vector<EventSource> event_sources() override {
     std::vector<EventSource> v;
     for (auto& c : conns_) v.push_back(c->event_source());
     return v;
   }
 
-  void run(TickQueue& q, std::atomic<bool>& stop) override {
-    fprintf(stderr, "[sbe] jeda snapshot %lld ms setelah batas detik\n", (long long)(delay_ns_ / 1'000'000));
-    std::vector<Tick> buf;
-    buf.reserve(n_total_ + 16);
+  void run(std::atomic<bool>& stop) override {
     std::vector<uint64_t> prev_msgs(conns_.size(), 0);
     size_t started = 0;
     int64_t next_start = steady_ms();
-    int64_t last_bucket = 0;
     int64_t last_wd = steady_ms(), last_rep = last_wd;
 
     while (!stop.load(std::memory_order_relaxed)) {
-      int64_t ms = steady_ms();
+      const int64_t ms = steady_ms();
 
       // start koneksi bertahap (stagger) supaya tidak menabrak batas percobaan koneksi
       if (started < conns_.size() && ms >= next_start) {
         conns_[started++]->start();
         next_start = ms + kStaggerMs;
       }
-
-      int64_t now = now_ns();
-      int64_t T = now - now % kNsSec;
-      if (T > last_bucket && now >= T + delay_ns_) {
-        buf.clear();
-        for (auto& c : conns_)
-          if (c->alive(ms)) c->snapshot(buf, T);
-        bool ok = true;
-        for (const Tick& t : buf) {
-          while (!q.push(t)) {  // backpressure
-            if (stop.load()) { ok = false; break; }
-            std::this_thread::yield();
-          }
-          if (!ok) break;
-        }
-        if (!ok) break;
-        last_bucket = T;
-      }
-
       if (ms - last_wd >= 1000) {
         for (auto& c : conns_) c->watchdog(ms);
         last_wd = ms;
@@ -834,11 +797,7 @@ class ExchFeed : public Feed {
         report(ms - last_rep, prev_msgs);
         last_rep = ms;
       }
-
-      int64_t next = (T > last_bucket) ? T + delay_ns_ : T + kNsSec + delay_ns_;
-      int64_t wait = next - now_ns();
-      if (wait > 0)
-        std::this_thread::sleep_for(std::chrono::nanoseconds(std::min<int64_t>(wait, 20'000'000)));
+      nap_ms(50, stop);
     }
 
     for (auto& c : conns_) c->request_stop();
@@ -866,7 +825,6 @@ class ExchFeed : public Feed {
 
   std::shared_ptr<ExchAdapter> ad_;
   size_t n_total_;
-  int64_t delay_ns_;
   std::vector<std::unique_ptr<ExchConnection>> conns_;
 };
 

@@ -1,7 +1,8 @@
 #pragma once
 // BinanceSbeFeed: bestBidAsk (SBE) dari stream-sbe.binance.com, dipecah ke N koneksi WebSocket.
-// Tiap koneksi = 1 thread (Beast blocking) yang hanya menyimpan quote terakhir per simbol.
-// Thread yang memanggil run() = satu-satunya producer SPSC: tiap detik ia mengambil snapshot.
+// Tiap koneksi = 1 thread (Beast blocking). Setiap perubahan best bid/ask menjadi satu Event di antrean
+// SPSC milik koneksi itu (thread koneksi = satu-satunya producer). Quote terakhir per simbol disimpan
+// untuk deduplikasi dan untuk keyframe berkala.
 #include <openssl/ssl.h>
 #include <sys/socket.h>
 
@@ -42,14 +43,9 @@ using WsStream = websocket::stream<beast::ssl_stream<beast::tcp_stream>>;
 inline constexpr size_t kMaxStreamsPerConn = 1000;  // batas Binance 1024, sisakan margin
 inline constexpr size_t kSubscribeBatch = 100;      // stream per pesan SUBSCRIBE
 inline constexpr int kSubscribeGapMs = 250;         // 4 pesan/detik (batas 5/detik/koneksi)
-inline constexpr int64_t kAliveMs = 25'000;         // tanpa frame > ini: koneksi tidak ikut snapshot
 inline constexpr int64_t kDeadMs = 45'000;          // tanpa frame > ini: paksa reconnect
 inline constexpr int64_t kReportMs = 30'000;
 inline constexpr int kStaggerMs = 3'000;            // jeda antar start koneksi
-// Snapshot diambil sample_delay_ms setelah batas detik, supaya update yang sedang di jalan (lag) ikut masuk.
-// Nilai bawaan per bursa dipilih dari lag terukur (lihat default_sample_delay_ms); bisa diubah dengan --sample-delay-ms.
-inline constexpr int kDefaultSampleDelayMs = 30;
-inline constexpr int kMaxSampleDelayMs = 500;
 inline constexpr int64_t kNsSec = 1'000'000'000LL;
 inline constexpr uint16_t kTemplateBestBidAsk = 10001;
 inline constexpr uint16_t kSchemaId = 1;
@@ -60,7 +56,7 @@ struct BinanceConfig {
   std::string sbe_port = "443";
   std::string rest_host = "data-api.binance.vision";
   int connections = 3;
-  int sample_delay_ms = kDefaultSampleDelayMs;
+  int keyframe_sec = kDefaultKeyframeSec;        // interval keyframe (detik); 0 = mati
 };
 
 inline int64_t steady_ms() {
@@ -256,32 +252,14 @@ inline std::vector<std::string> pick_evenly(const std::vector<std::string>& v, s
 struct Quote {
   int64_t bid_px = 0, ask_px = 0, bid_qty = 0, ask_qty = 0;
   int64_t ev_us = 0;
-  bool valid = false;
-  bool streamed = false;  // sudah ada update dari stream pada sesi koneksi ini (quote seed REST belum)
+  bool valid = false;     // sudah menerima minimal satu update dari WebSocket pada proses ini
+  bool streamed = false;  // sudah ada update dari stream pada sesi koneksi ini
 };
 
 // Event dicatat bila quote berubah, atau bila ini update stream pertama simbol itu pada sesi ini
 // (menjadi titik awal untuk penyelarasan waktu, termasuk setelah reconnect).
 inline bool quote_changed(const Quote& q, int64_t bp, int64_t ap, int64_t bq, int64_t aq) {
   return !q.streamed || q.bid_px != bp || q.ask_px != ap || q.bid_qty != bq || q.ask_qty != aq;
-}
-
-inline std::vector<std::pair<std::string, Quote>> fetch_book_tickers(const std::string& rest_host) {
-  std::string body = https_get(rest_host, "/api/v3/ticker/bookTicker");
-  json::value jv = json::parse(body);
-  std::vector<std::pair<std::string, Quote>> out;
-  for (const auto& e : jv.as_array()) {
-    const auto& o = e.as_object();
-    Quote q;
-    if (!parse_decimal_1e8(sv_of(o.at("bidPrice")), q.bid_px) ||
-        !parse_decimal_1e8(sv_of(o.at("askPrice")), q.ask_px) ||
-        !parse_decimal_1e8(sv_of(o.at("bidQty")), q.bid_qty) ||
-        !parse_decimal_1e8(sv_of(o.at("askQty")), q.ask_qty))
-      continue;
-    q.valid = true;
-    out.emplace_back(std::string(sv_of(o.at("symbol"))), q);
-  }
-  return out;
 }
 
 // ---------------------------------------------------------------- 1 koneksi WebSocket
@@ -297,7 +275,8 @@ class SbeConnection {
   SbeConnection(int id, const BinanceConfig& cfg, std::vector<std::string> names,
                 std::vector<int32_t> sym_ids)
       : id_(id), cfg_(cfg), names_(std::move(names)), sym_ids_(std::move(sym_ids)),
-        quotes_(names_.size()) {
+        quotes_(names_.size()), kf_us_((int64_t)cfg.keyframe_sec * 1'000'000LL),
+        evq_(std::make_unique<EventQueue>()) {
     index_.reserve(names_.size() * 2);
     for (size_t i = 0; i < names_.size(); ++i) index_.emplace(std::string_view(names_[i]), i);
     lag_.reserve(16384);
@@ -310,31 +289,7 @@ class SbeConnection {
 
   size_t size() const { return names_.size(); }
 
-  // Mode event. Harus dipanggil sebelum start().
-  void enable_events() { evq_ = std::make_unique<EventQueue>(); }
   EventSource event_source() { return EventSource{evq_.get(), &ev_drop_}; }
-
-  // Isi quote awal dari REST (hanya jika belum ada quote dari stream).
-  bool seed(const std::string& name, const Quote& q) {
-    std::lock_guard<std::mutex> lk(mu_);
-    auto it = index_.find(std::string_view(name));
-    if (it == index_.end()) return false;
-    if (!quotes_[it->second].valid) quotes_[it->second] = q;
-    return true;
-  }
-
-  bool alive(int64_t now_ms) const {
-    return connected_.load() && now_ms - last_rx_.load() < kAliveMs;
-  }
-
-  void snapshot(std::vector<Tick>& out, int64_t ts) {
-    std::lock_guard<std::mutex> lk(mu_);
-    for (size_t i = 0; i < quotes_.size(); ++i) {
-      const Quote& q = quotes_[i];
-      if (!q.valid) continue;
-      out.push_back(Tick{ts, sym_ids_[i], quote_age_ms(ts, q.ev_us), q.bid_px, q.ask_px, q.bid_qty, q.ask_qty});
-    }
-  }
 
   // Koneksi macet (tidak ada frame, termasuk ping server) -> putus paksa.
   void watchdog(int64_t now_ms) {
@@ -408,9 +363,20 @@ class SbeConnection {
     }
   }
 
-  // Event kontrol. Hanya dipanggil dari thread koneksi (producer tunggal antrean event).
+  // Hanya dipanggil dari thread koneksi (producer tunggal antrean event). Tidak pernah memblokir.
   void push_event(const Event& e) {
-    if (evq_ && !evq_->push(e)) ev_drop_.fetch_add(1, std::memory_order_relaxed);
+    if (!evq_->push(e)) ev_drop_.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  // Tulis keadaan terakhir semua simbol yang pernah menerima update. Dipanggil dengan mu_ dipegang,
+  // sebelum event yang sedang diproses, sehingga urutan antrean tetap konsisten.
+  void emit_keyframes(int64_t now_us) {
+    kf_slot_ = now_us / kf_us_;
+    for (size_t i = 0; i < quotes_.size(); ++i) {
+      const Quote& q = quotes_[i];
+      if (!q.valid) continue;
+      push_event(Event{q.ev_us, now_us, sym_ids_[i], kEvKeyframe, q.bid_px, q.ask_px, q.bid_qty, q.ask_qty});
+    }
   }
   void emit_up() {
     {
@@ -530,10 +496,11 @@ class SbeConnection {
     const int64_t now_us = wall_us();
     const int64_t lag = now_us - b.ev_us;
     std::lock_guard<std::mutex> lk(mu_);
+    if (kf_us_ > 0 && now_us / kf_us_ != kf_slot_) emit_keyframes(now_us);
     auto it = index_.find(b.sym);
     if (it == index_.end()) { ++unknown_; return; }
     Quote& q = quotes_[it->second];
-    if (evq_ && quote_changed(q, b.bid_px, b.ask_px, b.bid_qty, b.ask_qty))
+    if (quote_changed(q, b.bid_px, b.ask_px, b.bid_qty, b.ask_qty))
       push_event(Event{b.ev_us, now_us, sym_ids_[it->second], kEvQuote, b.bid_px, b.ask_px, b.bid_qty, b.ask_qty});
     q.bid_px = b.bid_px; q.ask_px = b.ask_px;
     q.bid_qty = b.bid_qty; q.ask_qty = b.ask_qty;
@@ -570,7 +537,9 @@ class SbeConnection {
   std::atomic<int64_t> last_rx_{0};
   std::atomic<uint64_t> msgs_{0}, bad_{0}, unknown_{0}, overflow_{0}, clamp_{0}, reconnects_{0};
   std::atomic<size_t> ovf_syms_{0};
-  std::unique_ptr<EventQueue> evq_;            // null bila mode event mati
+  int64_t kf_us_;                              // interval keyframe (mikrodetik); 0 = mati
+  int64_t kf_slot_ = -1;                       // slot keyframe terakhir (epoch / kf_us_); dijaga mu_
+  std::unique_ptr<EventQueue> evq_;
   std::atomic<uint64_t> ev_drop_{0};
   bool up_emitted_ = false;                    // thread koneksi saja
 };
@@ -595,55 +564,26 @@ class BinanceSbeFeed : public Feed {
     fprintf(stderr, "[sbe] %zu simbol dibagi ke %zu koneksi\n", n_total_, n);
   }
 
-  void enable_events() override {
-    for (auto& c : conns_) c->enable_events();
-  }
   std::vector<EventSource> event_sources() override {
     std::vector<EventSource> v;
     for (auto& c : conns_) v.push_back(c->event_source());
     return v;
   }
 
-  void run(TickQueue& q, std::atomic<bool>& stop) override {
-    const int64_t delay_ns = (int64_t)cfg_.sample_delay_ms * 1'000'000LL;
-    fprintf(stderr, "[sbe] jeda snapshot %d ms setelah batas detik\n", cfg_.sample_delay_ms);
-    seed_from_rest();
-
-    std::vector<Tick> buf;
-    buf.reserve(n_total_ + 16);
+  void run(std::atomic<bool>& stop) override {
     std::vector<uint64_t> prev_msgs(conns_.size(), 0);
     size_t started = 0;
     int64_t next_start = steady_ms();
-    int64_t last_bucket = 0;
     int64_t last_wd = steady_ms(), last_rep = last_wd;
 
     while (!stop.load(std::memory_order_relaxed)) {
-      int64_t ms = steady_ms();
+      const int64_t ms = steady_ms();
 
       // start koneksi bertahap (stagger) supaya tidak menabrak batas percobaan koneksi
       if (started < conns_.size() && ms >= next_start) {
         conns_[started++]->start();
         next_start = ms + kStaggerMs;
       }
-
-      int64_t now = now_ns();
-      int64_t T = now - now % kNsSec;
-      if (T > last_bucket && now >= T + delay_ns) {
-        buf.clear();
-        for (auto& c : conns_)
-          if (c->alive(ms)) c->snapshot(buf, T);
-        bool ok = true;
-        for (const Tick& t : buf) {
-          while (!q.push(t)) {  // backpressure
-            if (stop.load()) { ok = false; break; }
-            std::this_thread::yield();
-          }
-          if (!ok) break;
-        }
-        if (!ok) break;
-        last_bucket = T;
-      }
-
       if (ms - last_wd >= 1000) {
         for (auto& c : conns_) c->watchdog(ms);
         last_wd = ms;
@@ -652,11 +592,7 @@ class BinanceSbeFeed : public Feed {
         report(ms - last_rep, prev_msgs);
         last_rep = ms;
       }
-
-      int64_t next = (T > last_bucket) ? T + delay_ns : T + kNsSec + delay_ns;
-      int64_t wait = next - now_ns();
-      if (wait > 0)
-        std::this_thread::sleep_for(std::chrono::nanoseconds(std::min<int64_t>(wait, 20'000'000)));
+      nap_ms(50, stop);
     }
 
     for (auto& c : conns_) c->request_stop();
@@ -664,19 +600,6 @@ class BinanceSbeFeed : public Feed {
   }
 
  private:
-  void seed_from_rest() {
-    try {
-      auto bt = fetch_book_tickers(cfg_.rest_host);
-      size_t hit = 0;
-      for (const auto& [name, quote] : bt)
-        for (auto& c : conns_)
-          if (c->seed(name, quote)) { ++hit; break; }
-      fprintf(stderr, "[sbe] seed REST bookTicker: %zu/%zu simbol\n", hit, n_total_);
-    } catch (const std::exception& e) {
-      fprintf(stderr, "[sbe] seed REST gagal (lanjut tanpa seed): %s\n", e.what());
-    }
-  }
-
   void report(int64_t dt_ms, std::vector<uint64_t>& prev) {
     for (size_t i = 0; i < conns_.size(); ++i) {
       auto s = conns_[i]->take_stats();

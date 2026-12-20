@@ -1,8 +1,9 @@
-// lat_probe: ukur berapa lama setelah label detiknya sebuah bucket muncul di hot DB.
+// lat_probe: ukur berapa lama setelah waktu tibanya (recv_us) sebuah event muncul terbaca di hot DB.
 // Read-only polling; tidak menyentuh collector. Jalankan paralel dengan collector.
+// Ini latency jalur penyimpanan (batch 50 ms + insert), bukan jalur siaran ke model; untuk siaran pakai live_reader.
 //
 //   --db PATH        default hot.db
-//   --seconds N      lama pengukuran (default 120)
+//   --seconds N      lama pengukuran (default 60)
 //   --poll-ms P      interval polling (default 10)
 #include <sqlite3.h>
 #include <algorithm>
@@ -15,8 +16,8 @@
 #include <thread>
 #include <vector>
 
-static int64_t now_ns() {
-  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+static int64_t now_us() {
+  return std::chrono::duration_cast<std::chrono::microseconds>(
              std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
@@ -28,7 +29,7 @@ static double pct(std::vector<double> v, double p) {
 
 int main(int argc, char** argv) {
   std::string db_path = "hot.db";
-  int seconds = 120, poll_ms = 10;
+  int seconds = 60, poll_ms = 10;
   for (int i = 1; i < argc; ++i) {
     if (!strcmp(argv[i], "--db") && i + 1 < argc) db_path = argv[++i];
     else if (!strcmp(argv[i], "--seconds") && i + 1 < argc) seconds = atoi(argv[++i]);
@@ -42,43 +43,40 @@ int main(int argc, char** argv) {
       throw std::runtime_error(std::string("open: ") + sqlite3_errmsg(db));
     sqlite3_busy_timeout(db, 1000);
 
-    // Titik awal: bucket terbaru yang sudah ada. Hanya bucket yang muncul setelah ini dihitung.
+    // Titik awal: event terbaru yang sudah ada. Hanya event yang muncul setelah ini dihitung.
     int64_t last = 0;
     {
       sqlite3_stmt* s0 = nullptr;
-      if (sqlite3_prepare_v2(db, "SELECT COALESCE(MAX(ts),0) FROM ticks", -1, &s0, nullptr) != SQLITE_OK)
+      if (sqlite3_prepare_v2(db, "SELECT COALESCE(MAX(recv_us),0) FROM events", -1, &s0, nullptr) != SQLITE_OK)
         throw std::runtime_error(std::string("prepare: ") + sqlite3_errmsg(db));
       if (sqlite3_step(s0) == SQLITE_ROW) last = sqlite3_column_int64(s0, 0);
       sqlite3_finalize(s0);
     }
 
-    // Bucket berikutnya yang belum terlihat (seek indeks PK, murah).
-    if (sqlite3_prepare_v2(db, "SELECT ts FROM ticks WHERE ts > ?1 ORDER BY ts LIMIT 1",
+    // Event baru sejak titik terakhir (seek indeks PK, murah).
+    if (sqlite3_prepare_v2(db, "SELECT recv_us FROM events WHERE recv_us > ?1 AND (flags & 255) = 0 ORDER BY recv_us",
                            -1, &st, nullptr) != SQLITE_OK)
       throw std::runtime_error(std::string("prepare: ") + sqlite3_errmsg(db));
 
     fprintf(stderr, "lat_probe: %d detik, polling %d ms\n", seconds, poll_ms);
     std::vector<double> delay_ms;
-    const int64_t end = now_ns() + (int64_t)seconds * 1'000'000'000LL;
-    while (now_ns() < end) {
-      for (;;) {
-        sqlite3_bind_int64(st, 1, last);
-        int rc = sqlite3_step(st);
-        if (rc != SQLITE_ROW) { sqlite3_reset(st); break; }
-        int64_t ts = sqlite3_column_int64(st, 0);
-        int64_t wall = now_ns();
-        sqlite3_reset(st);
-        delay_ms.push_back((double)(wall - ts) / 1e6);
-        last = ts;
+    const int64_t end = now_us() + (int64_t)seconds * 1'000'000LL;
+    while (now_us() < end) {
+      sqlite3_bind_int64(st, 1, last);
+      const int64_t wall = now_us();
+      while (sqlite3_step(st) == SQLITE_ROW) {
+        const int64_t r = sqlite3_column_int64(st, 0);
+        delay_ms.push_back((double)(wall - r) / 1000.0);
+        if (r > last) last = r;
       }
+      sqlite3_reset(st);
       std::this_thread::sleep_for(std::chrono::milliseconds(poll_ms));
     }
     sqlite3_finalize(st);
     sqlite3_close(db);
 
-    printf("lat bucket_to_visible_ms n=%zu min=%.0f med=%.0f p95=%.0f max=%.0f\n",
-           delay_ms.size(), pct(delay_ms, 0.0), pct(delay_ms, 0.5), pct(delay_ms, 0.95),
-           pct(delay_ms, 1.0));
+    printf("lat event_to_visible_ms n=%zu min=%.1f med=%.1f p95=%.1f p99=%.1f max=%.1f\n", delay_ms.size(),
+           pct(delay_ms, 0.0), pct(delay_ms, 0.5), pct(delay_ms, 0.95), pct(delay_ms, 0.99), pct(delay_ms, 1.0));
     return 0;
   } catch (const std::exception& e) {
     fprintf(stderr, "fatal: %s\n", e.what());

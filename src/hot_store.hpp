@@ -8,6 +8,8 @@
 #include "types.hpp"
 
 // Hot tier di SQLite (WAL). Dipakai collector (tulis) dan exporter (watermark/trim).
+// Hanya tabel events (satu baris per perubahan quote). Tabel ticks dan gaps dari versi snapshot per detik
+// tidak lagi dibuat atau dipakai; pada database lama keduanya dibiarkan apa adanya (boleh di-DROP).
 class HotStore {
  public:
   explicit HotStore(const std::string& path) {
@@ -16,29 +18,18 @@ class HotStore {
     exec("PRAGMA journal_mode=WAL;"
          "PRAGMA synchronous=NORMAL;"
          "PRAGMA cache_size=-8192;");   // 8 MB
-    // PK (ts, sym): insert hampir selalu append di ujung B-tree,
-    // range scan per waktu murah, trim per waktu murah.
-    exec("CREATE TABLE IF NOT EXISTS ticks("
-         " ts INTEGER NOT NULL, sym INTEGER NOT NULL,"
-         " bid_px INTEGER, ask_px INTEGER, bid_qty INTEGER, ask_qty INTEGER,"
-         " age_ms INTEGER,"
-         " PRIMARY KEY(ts, sym)) WITHOUT ROWID;"
-         "CREATE TABLE IF NOT EXISTS symbols(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);"
+    exec("CREATE TABLE IF NOT EXISTS symbols(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);"
          "CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v INTEGER) WITHOUT ROWID;"
-         "INSERT OR IGNORE INTO meta VALUES('wm',0);"
          "INSERT OR IGNORE INTO meta VALUES('wm_ev',0);"
-         "CREATE TABLE IF NOT EXISTS gaps(sym INTEGER, from_ts INTEGER, to_ts INTEGER);"
-         // Event per perubahan quote (mode --events). PK (recv_us, seq): append berurutan waktu tiba,
-         // seq membedakan baris pada mikrodetik yang sama. Tabel kosong bila mode event mati.
+         // Event per perubahan quote. PK (recv_us, seq): append berurutan waktu tiba, seq membedakan
+         // baris pada mikrodetik yang sama.
          "CREATE TABLE IF NOT EXISTS events("
          " recv_us INTEGER NOT NULL, seq INTEGER NOT NULL, sym INTEGER NOT NULL, ev_us INTEGER,"
          " bid_px INTEGER, ask_px INTEGER, bid_qty INTEGER, ask_qty INTEGER,"
          " flags INTEGER NOT NULL DEFAULT 0,"
          " PRIMARY KEY(recv_us, seq)) WITHOUT ROWID;");
-    migrate_age_ms();
   }
   ~HotStore() {
-    if (ins_) sqlite3_finalize(ins_);
     if (ins_ev_) sqlite3_finalize(ins_ev_);
     sqlite3_close(db_);
   }
@@ -101,33 +92,6 @@ class HotStore {
     return ids;
   }
 
-  // Satu batch = satu transaksi. INSERT OR IGNORE => backfill/replay aman diulang.
-  void insert_batch(const Tick* t, size_t n) {
-    if (!ins_)
-      ins_ = prepare("INSERT OR IGNORE INTO ticks(ts,sym,bid_px,ask_px,bid_qty,ask_qty,age_ms) "
-                     "VALUES(?,?,?,?,?,?,?)");
-    exec("BEGIN");
-    try {
-      for (size_t i = 0; i < n; ++i) {
-        sqlite3_bind_int64(ins_, 1, t[i].ts);
-        sqlite3_bind_int(ins_, 2, t[i].sym);
-        sqlite3_bind_int64(ins_, 3, t[i].bid_px);
-        sqlite3_bind_int64(ins_, 4, t[i].ask_px);
-        sqlite3_bind_int64(ins_, 5, t[i].bid_qty);
-        sqlite3_bind_int64(ins_, 6, t[i].ask_qty);
-        if (t[i].age_ms == kAgeUnknown) sqlite3_bind_null(ins_, 7);
-        else sqlite3_bind_int(ins_, 7, t[i].age_ms);
-        step_done(ins_);
-        sqlite3_reset(ins_);
-      }
-    } catch (...) {
-      sqlite3_reset(ins_);
-      sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
-      throw;
-    }
-    commit_or_rollback();
-  }
-
   // Event: satu batch = satu transaksi. `seq` dinaikkan per baris dan dibawa antar batch oleh pemanggil.
   void insert_events(const Event* e, size_t n, int64_t& seq) {
     if (!ins_ev_)
@@ -156,22 +120,7 @@ class HotStore {
     commit_or_rollback();
   }
 
-  // sym = -1 berarti semua simbol. Rentang inklusif, dalam ns.
-  void insert_gap(int sym, int64_t from_ts, int64_t to_ts) {
-    exec(("INSERT INTO gaps VALUES(" + std::to_string(sym) + "," +
-          std::to_string(from_ts) + "," + std::to_string(to_ts) + ")").c_str());
-  }
-
-  // --- dipakai collector & exporter ---
-  int64_t watermark() { return query_i64("SELECT v FROM meta WHERE k='wm'"); }
-  int64_t min_ts() { return query_i64("SELECT COALESCE(MIN(ts),0) FROM ticks"); }
-  int64_t max_ts() { return query_i64("SELECT COALESCE(MAX(ts),0) FROM ticks"); }
-
-  void set_watermark(int64_t wm) {
-    exec(("UPDATE meta SET v=" + std::to_string(wm) + " WHERE k='wm'").c_str());
-  }
-
-  // --- event: watermark dalam ns (awal jam berikutnya), waktu baris dalam mikrodetik ---
+  // --- watermark dalam ns (awal jam berikutnya), waktu baris dalam mikrodetik ---
   int64_t event_watermark() { return query_i64("SELECT v FROM meta WHERE k='wm_ev'"); }
   int64_t min_event_us() { return query_i64("SELECT COALESCE(MIN(recv_us),0) FROM events"); }
   void set_event_watermark(int64_t wm) {
@@ -186,15 +135,6 @@ class HotStore {
     }
     sqlite3_wal_checkpoint_v2(db_, nullptr, SQLITE_CHECKPOINT_PASSIVE, nullptr, nullptr);
   }
-  // Hapus [from,to) per potongan kecil supaya WAL & lock writer tidak membengkak.
-  void delete_range(int64_t from, int64_t to, int64_t step = 60'000'000'000LL) {
-    for (int64_t a = from; a < to; a += step) {
-      int64_t b = a + step < to ? a + step : to;
-      exec(("DELETE FROM ticks WHERE ts>=" + std::to_string(a) +
-            " AND ts<" + std::to_string(b)).c_str());
-    }
-    sqlite3_wal_checkpoint_v2(db_, nullptr, SQLITE_CHECKPOINT_PASSIVE, nullptr, nullptr);
-  }
 
  private:
   // COMMIT yang gagal karena database sibuk meninggalkan transaksi terbuka; batalkan supaya percobaan ulang
@@ -205,24 +145,6 @@ class HotStore {
     } catch (...) {
       sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
       throw;
-    }
-  }
-
-  // Database lama belum punya kolom age_ms. Baris lama dibiarkan NULL (umur tidak diketahui).
-  // Collector dan exporter sama-sama membuka HotStore, jadi migrasi harus aman bila keduanya berlomba.
-  void migrate_age_ms() {
-    bool has = false;
-    sqlite3_stmt* st = prepare("PRAGMA table_info(ticks)");
-    while (sqlite3_step(st) == SQLITE_ROW) {
-      const unsigned char* nm = sqlite3_column_text(st, 1);
-      if (nm && std::string(reinterpret_cast<const char*>(nm)) == "age_ms") has = true;
-    }
-    sqlite3_finalize(st);
-    if (has) return;
-    try {
-      exec("ALTER TABLE ticks ADD COLUMN age_ms INTEGER");
-    } catch (const std::exception& e) {
-      if (std::string(e.what()).find("duplicate column") == std::string::npos) throw;
     }
   }
 
@@ -253,6 +175,5 @@ class HotStore {
     return v;
   }
   sqlite3* db_ = nullptr;
-  sqlite3_stmt* ins_ = nullptr;
   sqlite3_stmt* ins_ev_ = nullptr;
 };

@@ -1,12 +1,12 @@
 #pragma once
-// LiveServer: siarkan tiap bucket detik ke klien lokal lewat TCP (127.0.0.1) segera setelah tiba,
-// sebelum ditulis ke SQLite. Klien yang lambat diputus; tidak pernah menahan writer.
+// LiveServer: siarkan event ke klien lokal lewat TCP (127.0.0.1) segera setelah tiba, sebelum ditulis
+// ke SQLite. Klien yang lambat diputus; tidak pernah menahan writer.
 //
 // Protokol (little-endian), tiap frame: u32 tipe, u32 panjang payload, payload.
 //   tipe 1 = tabel simbol (dikirim sekali saat klien terhubung): JSON {"names":[...],"ids":[...]}
-//   tipe 2 = tick: array struct Tick mentah, 48 byte per baris (lihat tools/live_reader.py)
-//   tipe 3 = event: array struct Event mentah, 56 byte per baris (port event, mode --events). Satu baris per
-//            perubahan best bid/ask; baris kontrol memakai sym = -1 (lihat types.hpp)
+//   tipe 3 = event: array struct Event mentah, 56 byte per baris. Satu baris per perubahan best bid/ask
+//            (atau keyframe); baris kontrol memakai sym = -1 (lihat types.hpp)
+//   (tipe 2 = tick per detik dari versi lama sudah tidak dikirim)
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -28,7 +28,6 @@
 #include <vector>
 #include "types.hpp"
 
-static_assert(sizeof(Tick) == 48, "layout Tick harus 48 byte (dipakai klien)");
 static_assert(sizeof(Event) == 56, "layout Event harus 56 byte (dipakai klien)");
 
 inline std::string make_symbols_json(const std::vector<std::string>& names,
@@ -79,8 +78,7 @@ class LiveServer {
   LiveServer(const LiveServer&) = delete;
   LiveServer& operator=(const LiveServer&) = delete;
 
-  // Dipanggil writer, sebelum insert ke SQLite. Tidak pernah memblokir.
-  void publish(const Tick* t, size_t n) { publish_frame(2u, t, n * sizeof(Tick)); }
+  // Dipanggil pompa event, sebelum insert ke SQLite. Tidak pernah memblokir.
   void publish_events(const Event* e, size_t n) { publish_frame(3u, e, n * sizeof(Event)); }
 
  private:
