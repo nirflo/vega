@@ -26,11 +26,20 @@ class HotStore {
          "CREATE TABLE IF NOT EXISTS symbols(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);"
          "CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v INTEGER) WITHOUT ROWID;"
          "INSERT OR IGNORE INTO meta VALUES('wm',0);"
-         "CREATE TABLE IF NOT EXISTS gaps(sym INTEGER, from_ts INTEGER, to_ts INTEGER);");
+         "INSERT OR IGNORE INTO meta VALUES('wm_ev',0);"
+         "CREATE TABLE IF NOT EXISTS gaps(sym INTEGER, from_ts INTEGER, to_ts INTEGER);"
+         // Event per perubahan quote (mode --events). PK (recv_us, seq): append berurutan waktu tiba,
+         // seq membedakan baris pada mikrodetik yang sama. Tabel kosong bila mode event mati.
+         "CREATE TABLE IF NOT EXISTS events("
+         " recv_us INTEGER NOT NULL, seq INTEGER NOT NULL, sym INTEGER NOT NULL, ev_us INTEGER,"
+         " bid_px INTEGER, ask_px INTEGER, bid_qty INTEGER, ask_qty INTEGER,"
+         " flags INTEGER NOT NULL DEFAULT 0,"
+         " PRIMARY KEY(recv_us, seq)) WITHOUT ROWID;");
     migrate_age_ms();
   }
   ~HotStore() {
     if (ins_) sqlite3_finalize(ins_);
+    if (ins_ev_) sqlite3_finalize(ins_ev_);
     sqlite3_close(db_);
   }
   HotStore(const HotStore&) = delete;
@@ -116,7 +125,35 @@ class HotStore {
       sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
       throw;
     }
-    exec("COMMIT");
+    commit_or_rollback();
+  }
+
+  // Event: satu batch = satu transaksi. `seq` dinaikkan per baris dan dibawa antar batch oleh pemanggil.
+  void insert_events(const Event* e, size_t n, int64_t& seq) {
+    if (!ins_ev_)
+      ins_ev_ = prepare("INSERT OR IGNORE INTO events(recv_us,seq,sym,ev_us,bid_px,ask_px,bid_qty,ask_qty,flags) "
+                        "VALUES(?,?,?,?,?,?,?,?,?)");
+    exec("BEGIN");
+    try {
+      for (size_t i = 0; i < n; ++i) {
+        sqlite3_bind_int64(ins_ev_, 1, e[i].recv_us);
+        sqlite3_bind_int64(ins_ev_, 2, seq++);
+        sqlite3_bind_int(ins_ev_, 3, e[i].sym);
+        sqlite3_bind_int64(ins_ev_, 4, e[i].ev_us);
+        sqlite3_bind_int64(ins_ev_, 5, e[i].bid_px);
+        sqlite3_bind_int64(ins_ev_, 6, e[i].ask_px);
+        sqlite3_bind_int64(ins_ev_, 7, e[i].bid_qty);
+        sqlite3_bind_int64(ins_ev_, 8, e[i].ask_qty);
+        sqlite3_bind_int(ins_ev_, 9, e[i].flags);
+        step_done(ins_ev_);
+        sqlite3_reset(ins_ev_);
+      }
+    } catch (...) {
+      sqlite3_reset(ins_ev_);
+      sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+      throw;
+    }
+    commit_or_rollback();
   }
 
   // sym = -1 berarti semua simbol. Rentang inklusif, dalam ns.
@@ -133,6 +170,22 @@ class HotStore {
   void set_watermark(int64_t wm) {
     exec(("UPDATE meta SET v=" + std::to_string(wm) + " WHERE k='wm'").c_str());
   }
+
+  // --- event: watermark dalam ns (awal jam berikutnya), waktu baris dalam mikrodetik ---
+  int64_t event_watermark() { return query_i64("SELECT v FROM meta WHERE k='wm_ev'"); }
+  int64_t min_event_us() { return query_i64("SELECT COALESCE(MIN(recv_us),0) FROM events"); }
+  void set_event_watermark(int64_t wm) {
+    exec(("UPDATE meta SET v=" + std::to_string(wm) + " WHERE k='wm_ev'").c_str());
+  }
+  // Hapus [from_us,to_us) per potongan 60 detik.
+  void delete_events_range(int64_t from_us, int64_t to_us, int64_t step = 60'000'000LL) {
+    for (int64_t a = from_us; a < to_us; a += step) {
+      int64_t b = a + step < to_us ? a + step : to_us;
+      exec(("DELETE FROM events WHERE recv_us>=" + std::to_string(a) +
+            " AND recv_us<" + std::to_string(b)).c_str());
+    }
+    sqlite3_wal_checkpoint_v2(db_, nullptr, SQLITE_CHECKPOINT_PASSIVE, nullptr, nullptr);
+  }
   // Hapus [from,to) per potongan kecil supaya WAL & lock writer tidak membengkak.
   void delete_range(int64_t from, int64_t to, int64_t step = 60'000'000'000LL) {
     for (int64_t a = from; a < to; a += step) {
@@ -144,6 +197,17 @@ class HotStore {
   }
 
  private:
+  // COMMIT yang gagal karena database sibuk meninggalkan transaksi terbuka; batalkan supaya percobaan ulang
+  // oleh pemanggil dapat memulai transaksi baru.
+  void commit_or_rollback() {
+    try {
+      exec("COMMIT");
+    } catch (...) {
+      sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+      throw;
+    }
+  }
+
   // Database lama belum punya kolom age_ms. Baris lama dibiarkan NULL (umur tidak diketahui).
   // Collector dan exporter sama-sama membuka HotStore, jadi migrasi harus aman bila keduanya berlomba.
   void migrate_age_ms() {
@@ -190,4 +254,5 @@ class HotStore {
   }
   sqlite3* db_ = nullptr;
   sqlite3_stmt* ins_ = nullptr;
+  sqlite3_stmt* ins_ev_ = nullptr;
 };

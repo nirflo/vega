@@ -16,6 +16,9 @@
 //   --sample-delay-ms N  jeda snapshot setelah batas detik, 0..500 (default per bursa: binance 15, bybit 20,
 //                        okx 20 (bbo-tbt) atau 30 (tickers), bitget 30; sim 30)
 //   --okx-channel C      okx: bbo-tbt (default, 10 ms, otomatis turun ke tickers bila ditolak) atau tickers (100 ms)
+//   --events             mode event: catat TIAP perubahan best bid/ask (waktu kejadian + waktu tiba) ke tabel
+//                        events, di samping snapshot per detik. Feed sim memancarkan satu event per simbol per detik (untuk uji).
+//   --event-port P       siaran event ke model (127.0.0.1:P, frame tipe 3); 0 = mati (default). Butuh --events.
 //   env BINANCE_API_KEY  wajib untuk --feed binance (bybit, okx, bitget memakai data publik tanpa kunci)
 //
 // Satu proses collector = satu bursa. Untuk beberapa bursa jalankan beberapa proses, masing-masing
@@ -50,6 +53,12 @@ static constexpr int kSettleMs = 10;
 static constexpr int kIdleUs = 200;
 // Peringatan bila thread DB tertinggal sebanyak ini (kelipatannya) bucket.
 static constexpr size_t kBacklogWarn = 10;
+// Pompa event: kuras antrean koneksi; flush ke siaran dan thread DB tiap kEvFlushMs atau kEvBatch baris.
+static constexpr int kEvFlushMs = 50;
+static constexpr size_t kEvBatch = 2048;
+static constexpr int kEvIdleUs = 500;
+// Ringkasan event di log tiap kEvLogSec detik (tiap batch tidak dicatat satu per satu).
+static constexpr int kEvLogSec = 30;
 // Percobaan ulang saat database terkunci: jeda 1, 2, 3, ... detik. Total maksimum sekitar 28 detik
 // di luar busy_timeout SQLite pada tiap percobaan.
 static constexpr int kDbAttempts = 8;
@@ -75,11 +84,21 @@ static void retry_db(const char* what, F&& fn) {
   }
 }
 
+static int64_t wall_us_now() { return vega::wall_us(); }
+
+// Satu pekerjaan untuk thread DB: bucket detik (ticks) atau potongan event.
+struct Job {
+  std::vector<Tick> ticks;
+  std::vector<Event> events;
+};
+
 int main(int argc, char** argv) {
   std::string db_path = "hot.db";
   std::string feed_kind = "sim";
   int n_sym = -1;  // -1 = default per jenis feed
   int live_port = 0;
+  int event_port = 0;
+  bool events = false;
   int delay_ms = -1;  // -1 = bawaan per bursa
   vega::BinanceConfig bcfg;
   vega::ExchOpts xopts;  // host yang diatur eksplisit untuk bursa selain Binance
@@ -91,6 +110,8 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--rest-host") && i + 1 < argc) { bcfg.rest_host = argv[++i]; xopts.rest_host = bcfg.rest_host; }
     else if (!strcmp(argv[i], "--sbe-host") && i + 1 < argc) { bcfg.sbe_host = argv[++i]; xopts.ws_host = bcfg.sbe_host; }
     else if (!strcmp(argv[i], "--live-port") && i + 1 < argc) live_port = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--events")) events = true;
+    else if (!strcmp(argv[i], "--event-port") && i + 1 < argc) event_port = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--sample-delay-ms") && i + 1 < argc) delay_ms = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--okx-channel") && i + 1 < argc) xopts.okx_channel = argv[++i];
   }
@@ -103,6 +124,10 @@ int main(int argc, char** argv) {
     return 1;
   }
   if (delay_ms < 0) delay_ms = vega::default_sample_delay_ms(feed_kind, xopts.okx_channel);
+  if (event_port > 0 && !events) {
+    fprintf(stderr, "fatal: --event-port butuh --events\n");
+    return 1;
+  }
   std::signal(SIGINT, on_sig);
   std::signal(SIGTERM, on_sig);
 
@@ -161,6 +186,8 @@ int main(int argc, char** argv) {
       return 1;
     }
 
+    if (events) feed->enable_events();  // sebelum feed->run(): antrean event dibuat sebelum koneksi mulai
+
     // Siaran ke model. Gagal bind tidak menghentikan collector.
     std::unique_ptr<LiveServer> live;
     if (live_port > 0) {
@@ -171,11 +198,20 @@ int main(int argc, char** argv) {
       }
     }
 
-    // Thread DB: menerima bucket dari publisher dan menulisnya ke SQLite.
+    std::unique_ptr<LiveServer> evlive;  // siaran event (port terpisah, tidak mengganggu siaran 1 detik)
+    if (event_port > 0) {
+      try {
+        evlive = std::make_unique<LiveServer>(event_port, symbols_json);
+      } catch (const std::exception& e) {
+        fprintf(stderr, "[live] siaran event dimatikan: %s\n", e.what());
+      }
+    }
+
+    // Thread DB: menerima bucket dan potongan event, lalu menulisnya ke SQLite.
     // Dari titik ini hanya thread ini yang menyentuh `store`.
     std::mutex job_mu;
     std::condition_variable job_cv;
-    std::deque<std::vector<Tick>> jobs;
+    std::deque<Job> jobs;
     bool publisher_done = false;
     std::atomic<bool> db_failed{false};
 
@@ -191,15 +227,40 @@ int main(int argc, char** argv) {
           if (wm > NS_SEC && wm - NS_SEC > last_ts) last_ts = wm - NS_SEC;
         });
         uint64_t total = 0;
+        int64_t ev_seq = 0;  // pembeda baris event pada mikrodetik yang sama (per proses)
+        uint64_t ev_rows = 0, ev_batches = 0;
+        double ev_max_ms = 0;
+        auto ev_log_at = std::chrono::steady_clock::now();
         for (;;) {
           std::vector<Tick> rows;
+          std::vector<Event> evs;
           {
             std::unique_lock<std::mutex> lk(job_mu);
             job_cv.wait(lk, [&] { return !jobs.empty() || publisher_done; });
             if (jobs.empty()) break;  // publisher selesai dan antrean habis
-            rows = std::move(jobs.front());
+            rows = std::move(jobs.front().ticks);
+            evs = std::move(jobs.front().events);
             jobs.pop_front();
           }
+
+          if (!evs.empty()) {
+            auto e0 = std::chrono::steady_clock::now();
+            retry_db("events", [&] { store.insert_events(evs.data(), evs.size(), ev_seq); });
+            auto ems = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - e0).count();
+            ev_rows += evs.size();
+            ++ev_batches;
+            if (ems > ev_max_ms) ev_max_ms = ems;
+            if (ems > 500.0) fprintf(stderr, "WARN insert events lambat: %zu baris %.0f ms\n", evs.size(), ems);
+            auto en = std::chrono::steady_clock::now();
+            if (en - ev_log_at >= std::chrono::seconds(kEvLogSec)) {
+              double secs = std::chrono::duration<double>(en - ev_log_at).count();
+              fprintf(stderr, "events: %llu baris, %.0f baris/s, %llu batch, insert maks %.1f ms\n",
+                      (unsigned long long)ev_rows, (double)ev_rows / secs, (unsigned long long)ev_batches,
+                      ev_max_ms);
+              ev_rows = 0; ev_batches = 0; ev_max_ms = 0; ev_log_at = en;
+            }
+          }
+          if (rows.empty()) continue;
 
           // Deteksi detik yang terlewat. Feed mengisi baris urut naik menurut ts.
           std::vector<std::pair<int64_t, int64_t>> gaps;  // [from,to] inklusif
@@ -245,6 +306,56 @@ int main(int argc, char** argv) {
       }
     });
 
+    // Pompa event: menguras antrean event tiap koneksi (producer tunggal per antrean), menyiarkan ke model,
+    // lalu menyerahkan ke thread DB. Berhenti setelah feed selesai dan semua antrean terkuras.
+    std::atomic<bool> feed_done{false};
+    std::thread ev_th;
+    if (events) {
+      ev_th = std::thread([&] {
+        const std::vector<EventSource> src = feed->event_sources();
+        std::vector<uint64_t> last_drop(src.size(), 0);
+        std::vector<Event> eb;
+        eb.reserve(kEvBatch + 64);
+        auto last_flush = std::chrono::steady_clock::now();
+        auto flush = [&] {
+          if (eb.empty()) return;
+          if (evlive) evlive->publish_events(eb.data(), eb.size());
+          {
+            std::lock_guard<std::mutex> lk(job_mu);
+            jobs.push_back(Job{{}, std::move(eb)});
+          }
+          job_cv.notify_one();
+          eb = std::vector<Event>();
+          eb.reserve(kEvBatch + 64);
+          last_flush = std::chrono::steady_clock::now();
+        };
+        for (;;) {
+          const bool done = feed_done.load();  // dibaca SEBELUM menguras: kuras terakhir mencakup semuanya
+          bool got = false;
+          for (size_t i = 0; i < src.size(); ++i) {
+            if (!src[i].q) continue;
+            Event e;
+            while (src[i].q->pop(e)) {
+              eb.push_back(e);
+              got = true;
+              if (eb.size() >= kEvBatch) flush();
+            }
+            const uint64_t d = src[i].dropped->load(std::memory_order_relaxed);
+            if (d > last_drop[i]) {
+              fprintf(stderr, "WARN antrean event koneksi %zu penuh: %llu event terbuang\n", i,
+                      (unsigned long long)(d - last_drop[i]));
+              eb.push_back(Event{0, wall_us_now(), -1, ev_flags(kEvDropped, (int)i), (int64_t)(d - last_drop[i]), 0, 0, 0});
+              last_drop[i] = d;
+            }
+          }
+          if (!eb.empty() && (done || std::chrono::steady_clock::now() - last_flush >= std::chrono::milliseconds(kEvFlushMs)))
+            flush();
+          if (done) break;
+          if (!got) std::this_thread::sleep_for(std::chrono::microseconds(kEvIdleUs));
+        }
+      });
+    }
+
     // Publisher: kumpulkan, lalu begitu bucket detik terbaru lengkap (n_feed baris),
     // atau antrean diam kSettleMs, atau paling lambat 1 detik: siarkan ke model dan serahkan ke thread DB.
     std::vector<Tick> batch;
@@ -275,7 +386,7 @@ int main(int argc, char** argv) {
         size_t depth;
         {
           std::lock_guard<std::mutex> lk(job_mu);
-          jobs.push_back(std::move(batch));
+          jobs.push_back(Job{std::move(batch), {}});
           depth = jobs.size();
         }
         job_cv.notify_one();
@@ -290,6 +401,8 @@ int main(int argc, char** argv) {
       if (stopping && batch.empty()) break;
     }
     feed_th.join();
+    feed_done = true;
+    if (ev_th.joinable()) ev_th.join();  // kuras sisa event sebelum thread DB diberi tanda selesai
     {
       std::lock_guard<std::mutex> lk(job_mu);
       publisher_done = true;

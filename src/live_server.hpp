@@ -5,6 +5,8 @@
 // Protokol (little-endian), tiap frame: u32 tipe, u32 panjang payload, payload.
 //   tipe 1 = tabel simbol (dikirim sekali saat klien terhubung): JSON {"names":[...],"ids":[...]}
 //   tipe 2 = tick: array struct Tick mentah, 48 byte per baris (lihat tools/live_reader.py)
+//   tipe 3 = event: array struct Event mentah, 56 byte per baris (port event, mode --events). Satu baris per
+//            perubahan best bid/ask; baris kontrol memakai sym = -1 (lihat types.hpp)
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -27,6 +29,7 @@
 #include "types.hpp"
 
 static_assert(sizeof(Tick) == 48, "layout Tick harus 48 byte (dipakai klien)");
+static_assert(sizeof(Event) == 56, "layout Event harus 56 byte (dipakai klien)");
 
 inline std::string make_symbols_json(const std::vector<std::string>& names,
                                      const std::vector<int32_t>& ids) {
@@ -77,13 +80,17 @@ class LiveServer {
   LiveServer& operator=(const LiveServer&) = delete;
 
   // Dipanggil writer, sebelum insert ke SQLite. Tidak pernah memblokir.
-  void publish(const Tick* t, size_t n) {
-    if (n == 0) return;
+  void publish(const Tick* t, size_t n) { publish_frame(2u, t, n * sizeof(Tick)); }
+  void publish_events(const Event* e, size_t n) { publish_frame(3u, e, n * sizeof(Event)); }
+
+ private:
+  void publish_frame(uint32_t type, const void* body, size_t len) {
+    if (len == 0) return;
     std::lock_guard<std::mutex> lk(mu_);
     if (clients_.empty()) return;
-    const uint32_t hdr[2] = {2u, (uint32_t)(n * sizeof(Tick))};
+    const uint32_t hdr[2] = {type, (uint32_t)len};
     for (size_t i = 0; i < clients_.size();) {
-      if (send_frame(clients_[i], hdr, t, n * sizeof(Tick))) {
+      if (send_frame(clients_[i], hdr, body, len)) {
         ++i;
       } else {
         ::close(clients_[i]);
@@ -93,7 +100,6 @@ class LiveServer {
     }
   }
 
- private:
   // Satu sendmsg tanpa blokir. Terkirim sebagian = bingkai rusak -> klien diputus.
   static bool send_frame(int fd, const uint32_t hdr[2], const void* body, size_t len) {
     iovec iov[2];

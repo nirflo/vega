@@ -527,6 +527,10 @@ class ExchConnection {
 
   bool alive(int64_t now_ms) const { return connected_.load() && now_ms - last_rx_.load() < kAliveMs; }
 
+  // Mode event. Harus dipanggil sebelum start().
+  void enable_events() { evq_ = std::make_unique<EventQueue>(); }
+  EventSource event_source() { return EventSource{evq_.get(), &ev_drop_}; }
+
   void snapshot(std::vector<Tick>& out, int64_t ts) {
     std::lock_guard<std::mutex> lk(mu_);
     for (size_t i = 0; i < quotes_.size(); ++i) {
@@ -597,6 +601,7 @@ class ExchConnection {
         if (!stop_) fprintf(stderr, "[sbe] conn%d: error: %s\n", id_, e.what());
       }
       connected_ = false;
+      emit_down();
       if (stop_) break;
       ++reconnects_;
       if (steady_ms() - t0 > 60'000) backoff = 1;  // sesi sehat -> backoff direset
@@ -604,6 +609,24 @@ class ExchConnection {
       nap_ms(backoff * 1000, stop_);
       backoff = std::min(backoff * 2, 30);
     }
+  }
+
+  // Event kontrol. Hanya dipanggil dari thread koneksi (producer tunggal antrean event).
+  void push_event(const Event& e) {
+    if (evq_ && !evq_->push(e)) ev_drop_.fetch_add(1, std::memory_order_relaxed);
+  }
+  void emit_up() {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      for (Quote& q : quotes_) q.streamed = false;  // update pertama tiap simbol dicatat sebagai titik awal
+    }
+    push_event(Event{0, wall_us(), -1, ev_flags(kEvConnUp, id_), 0, 0, 0, 0});
+    up_emitted_ = true;
+  }
+  void emit_down() {
+    if (!up_emitted_) return;
+    up_emitted_ = false;
+    push_event(Event{0, wall_us(), -1, ev_flags(kEvConnDown, id_), 0, 0, 0, 0});
   }
 
   void session() {
@@ -650,6 +673,7 @@ class ExchConnection {
     if (stop_) return;
     last_rx_ = steady_ms();
     connected_ = true;
+    emit_up();
     fprintf(stderr, "[sbe] conn%d: up, %zu stream\n", id_, natives_.size());
 
     const int ping_ms = ad_.ping_ms();
@@ -703,9 +727,11 @@ class ExchConnection {
       auto it = index_.find(std::string_view(u.native));
       if (it == index_.end()) { ++unknown_; continue; }
       Quote& q = quotes_[it->second];
+      if (evq_ && quote_changed(q, u.bid_px, u.ask_px, u.bid_qty, u.ask_qty))
+        push_event(Event{u.ev_us, now_us, sym_ids_[it->second], kEvQuote, u.bid_px, u.ask_px, u.bid_qty, u.ask_qty});
       q.bid_px = u.bid_px; q.ask_px = u.ask_px;
       q.bid_qty = u.bid_qty; q.ask_qty = u.ask_qty;
-      q.ev_us = u.ev_us; q.valid = true;
+      q.ev_us = u.ev_us; q.valid = true; q.streamed = true;
       uint64_t m = ++msgs_;
       if (u.ev_us > 0 && (m & 3) == 0 && lag_.size() < 16384) lag_.push_back(now_us - u.ev_us);
     }
@@ -728,6 +754,9 @@ class ExchConnection {
   std::atomic<bool> connected_{false};
   std::atomic<int64_t> last_rx_{0};
   std::atomic<uint64_t> msgs_{0}, bad_{0}, unknown_{0}, reconnects_{0};
+  std::unique_ptr<EventQueue> evq_;            // null bila mode event mati
+  std::atomic<uint64_t> ev_drop_{0};
+  bool up_emitted_ = false;                    // thread koneksi saja
 };
 
 // ---------------------------------------------------------------- feed
@@ -749,6 +778,15 @@ class ExchFeed : public Feed {
     for (size_t k = 0; k < n; ++k)
       conns_.push_back(std::make_unique<ExchConnection>((int)k, *ad_, std::move(ins[k]), std::move(id[k])));
     fprintf(stderr, "[sbe] %s: %zu simbol dibagi ke %zu koneksi\n", ad_->tag(), n_total_, n);
+  }
+
+  void enable_events() override {
+    for (auto& c : conns_) c->enable_events();
+  }
+  std::vector<EventSource> event_sources() override {
+    std::vector<EventSource> v;
+    for (auto& c : conns_) v.push_back(c->event_source());
+    return v;
   }
 
   void run(TickQueue& q, std::atomic<bool>& stop) override {
