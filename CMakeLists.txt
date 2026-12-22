@@ -7,22 +7,22 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 add_compile_options(-Wall -Wextra)
 
-find_package(SQLite3 REQUIRED)
 find_package(Threads REQUIRED)
 find_package(OpenSSL REQUIRED)
 find_package(Boost REQUIRED)   # header-only: Asio, Beast, JSON
 
 add_executable(collector src/collector.cpp)
-target_link_libraries(collector SQLite::SQLite3 Threads::Threads
+target_link_libraries(collector Threads::Threads
                       OpenSSL::SSL OpenSSL::Crypto Boost::headers)
 
 # Alat ukur read-only, terpisah dari collector.
 add_executable(soak_check src/soak_check.cpp)
-target_link_libraries(soak_check SQLite::SQLite3 Threads::Threads)
+target_link_libraries(soak_check Threads::Threads)
 add_executable(lat_probe src/lat_probe.cpp)
+target_link_libraries(lat_probe Threads::Threads)
+add_executable(evlog src/evlog.cpp)
 add_executable(live_reader src/live_reader.cpp)
 add_executable(loop_probe src/loop_probe.cpp)
-target_link_libraries(lat_probe SQLite::SQLite3 Threads::Threads)
 
 # Exporter butuh DuckDB (libduckdb + duckdb.hpp).
 # Dicari dulu di third_party/duckdb (khusus project ini), baru path sistem.
@@ -33,7 +33,7 @@ find_path(DUCKDB_INC duckdb.hpp HINTS ${DUCKDB_LOCAL})
 if(DUCKDB_LIB AND DUCKDB_INC)
   add_executable(exporter src/exporter.cpp)
   target_include_directories(exporter SYSTEM PRIVATE ${DUCKDB_INC})
-  target_link_libraries(exporter ${DUCKDB_LIB} SQLite::SQLite3 Threads::Threads)
+  target_link_libraries(exporter ${DUCKDB_LIB} Threads::Threads)
 else()
   message(WARNING "DuckDB tidak ditemukan, target exporter dilewati")
 endif()

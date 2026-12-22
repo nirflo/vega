@@ -2,6 +2,9 @@
 # Pasang Vega sebagai service systemd native (Rocky 9 / keluarga RHEL).
 #   sudo bash tools/install-native.sh [--bin-dir DIR] [--duckdb-lib /path/libduckdb.so]
 # Aman diulang: file /etc/vega/*.env yang sudah ada tidak ditimpa.
+# Port siaran event: binance 9510, bybit 9511, okx 9512, bitget 9513 (hanya 127.0.0.1).
+# Log event biner per jam ada di $DATA/<bursa>/log; exporter mengubahnya jadi Parquet di $DATA/<bursa>/events lalu menghapusnya.
+# --out pada EXPORT_ARGS hanya dipakai untuk membersihkan Parquet snapshot lama sesuai --keep-days.
 # Build binary tetap dengan caramu; skrip ini hanya memasang hasil di ./build.
 set -euo pipefail
 
@@ -71,7 +74,7 @@ install -d -m 0750 "$ROOT$CONF"
 for d in "" /binance /bybit /okx /bitget /tmp /reports; do install -d -m 0750 "$ROOT$DATA$d"; [[ -n "$ROOT" ]] || chown "$SVC_USER:$SVC_GROUP" "$DATA$d"; done
 
 log "binary ke $PREFIX"
-for b in collector exporter soak_check lat_probe live_reader loop_probe; do
+for b in collector exporter soak_check lat_probe live_reader loop_probe evlog; do
   if [[ -f "$BIN_SRC/$b" ]]; then install -m 0755 "$BIN_SRC/$b" "$ROOT$PREFIX/bin/$b"; echo "   $b"; fi
 done
 if [[ -f "$DUCK_LIB" ]]; then install -m 0755 "$DUCK_LIB" "$ROOT$PREFIX/lib/libduckdb.so"; echo "   libduckdb.so"; fi
@@ -142,7 +145,8 @@ WorkingDirectory=/var/lib/vega
 # flock: export antar bursa berjalan bergantian, jadi puncak memori tidak bertumpuk.
 ExecStart=/usr/bin/flock /var/lib/vega/.export.lock /opt/vega/bin/exporter $EXPORT_ARGS
 TimeoutStartSec=30min
-MemoryMax=700M
+# DuckDB dibatasi --mem-mb 2000; batas unit harus di atasnya.
+MemoryMax=2500M
 Nice=10
 IOSchedulingClass=idle
 NoNewPrivileges=yes
@@ -177,24 +181,24 @@ if [[ -f "$SRC/.env" ]]; then
   k="$(read_env_key "$SRC/.env" BINANCE_API_KEY)"
   if [[ -n "$k" ]]; then API_KEY="$k"; echo "   BINANCE_API_KEY diambil dari $SRC/.env (nilainya tidak ditampilkan)"; fi
 fi
-EXP="--keep-days 7 --mem-mb 300 --threads 1 --tmp-dir $DATA/tmp/duck"
+EXP="--keep-days 7 --mem-mb 2000 --threads 1 --shard-rows 1000000 --tmp-dir $DATA/tmp/duck"
 
 write_env binance <<EOF
 BINANCE_API_KEY=$API_KEY
-VEGA_ARGS=--db $DATA/binance/hot.db --feed binance --conns 3 --live-port 9500
-EXPORT_ARGS=--db $DATA/binance/hot.db --out $DATA/binance/parquet $EXP
+VEGA_ARGS=--log-dir $DATA/binance/log --feed binance --conns 3 --event-port 9510
+EXPORT_ARGS=--log-dir $DATA/binance/log --events-out $DATA/binance/events --out $DATA/binance/parquet $EXP
 EOF
 write_env bybit <<EOF
-VEGA_ARGS=--db $DATA/bybit/hot.db --feed bybit --conns 3 --live-port 9501
-EXPORT_ARGS=--db $DATA/bybit/hot.db --out $DATA/bybit/parquet $EXP
+VEGA_ARGS=--log-dir $DATA/bybit/log --feed bybit --conns 3 --event-port 9511
+EXPORT_ARGS=--log-dir $DATA/bybit/log --events-out $DATA/bybit/events --out $DATA/bybit/parquet $EXP
 EOF
 write_env okx <<EOF
-VEGA_ARGS=--db $DATA/okx/hot.db --feed okx --conns 3 --live-port 9502
-EXPORT_ARGS=--db $DATA/okx/hot.db --out $DATA/okx/parquet $EXP
+VEGA_ARGS=--log-dir $DATA/okx/log --feed okx --conns 3 --event-port 9512
+EXPORT_ARGS=--log-dir $DATA/okx/log --events-out $DATA/okx/events --out $DATA/okx/parquet $EXP
 EOF
 write_env bitget <<EOF
-VEGA_ARGS=--db $DATA/bitget/hot.db --feed bitget --conns 3 --live-port 9503
-EXPORT_ARGS=--db $DATA/bitget/hot.db --out $DATA/bitget/parquet $EXP
+VEGA_ARGS=--log-dir $DATA/bitget/log --feed bitget --conns 3 --event-port 9513
+EXPORT_ARGS=--log-dir $DATA/bitget/log --events-out $DATA/bitget/events --out $DATA/bitget/parquet $EXP
 EOF
 
 log "batas ukuran journal"

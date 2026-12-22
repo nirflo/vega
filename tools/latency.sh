@@ -1,17 +1,18 @@
 #!/bin/sh
+# Ukur latensi jalur event satu bursa: bursa -> collector -> pembaca TCP, plus kontrol loopback.
+#   EX=bybit tools/latency.sh 120
 set -eu
 DATA="${VEGA_DATA:-$HOME/vega/data}"; mkdir -p "$DATA/reports"
 SEC="${1:-120}"
 EX="${EX:-binance}"
 case "$EX" in
-  binance) SVC=vega-collector@binance; PORT=9500; DBF=$DATA/binance/hot.db ;;
-  bybit)   SVC=vega-collector@bybit;   PORT=9501; DBF=$DATA/bybit/hot.db ;;
-  okx)     SVC=vega-collector@okx;     PORT=9502; DBF=$DATA/okx/hot.db ;;
-  bitget)  SVC=vega-collector@bitget;  PORT=9503; DBF=$DATA/bitget/hot.db ;;
+  binance) SVC=vega-collector@binance; PORT=9510; LOGD=$DATA/binance/log ;;
+  bybit)   SVC=vega-collector@bybit;   PORT=9511; LOGD=$DATA/bybit/log ;;
+  okx)     SVC=vega-collector@okx;     PORT=9512; LOGD=$DATA/okx/log ;;
+  bitget)  SVC=vega-collector@bitget;  PORT=9513; LOGD=$DATA/bitget/log ;;
   *) echo "EX harus binance, bybit, okx, atau bitget" >&2; exit 1 ;;
 esac
-SAMPLE_MS="${SAMPLE_MS:-60}"
-WITH_SQLITE="${WITH_SQLITE:-0}"
+WITH_PROBE="${WITH_PROBE:-0}"
 WITH_LOOP="${WITH_LOOP:-1}"
 BIN=/opt/vega/bin
 cd "$(dirname "$0")/.."
@@ -24,13 +25,6 @@ clock_delta() {
   awk -v w="$(date +%s.%N)" '{ printf "%.3f\n", w - $1 }' /proc/uptime
 }
 
-stats() {
-  sort -n | awk '{a[NR]=$1}
-    END{ if(!NR){print "n=0"; exit}
-         printf "n=%d min=%.1f med=%.1f p95=%.1f max=%.1f\n",
-                NR, a[1], a[int((NR+1)/2)], a[int(0.95*(NR-1))+1], a[NR] }'
-}
-
 CSTART="$(systemctl show -p ActiveEnterTimestamp --value "$SVC" 2>/dev/null || true)"
 CSTART_EPOCH="$(date -d "$CSTART" +%s 2>/dev/null || echo 0)"
 BIN_EPOCH="$(stat -c %Y "$BIN/collector" 2>/dev/null || echo 0)"
@@ -38,16 +32,16 @@ STALE=0
 [ "$CSTART_EPOCH" -gt 0 ] && [ "$BIN_EPOCH" -gt "$CSTART_EPOCH" ] && STALE=1
 
 echo "bursa=${EX} service=${SVC} port=${PORT}"
-echo "ukur selama ${SEC} detik, sample-ms=${SAMPLE_MS}, sqlite=${WITH_SQLITE}, kontrol loopback=${WITH_LOOP}"
+echo "ukur selama ${SEC} detik, probe=${WITH_PROBE}, kontrol loopback=${WITH_LOOP}"
 CLK0="$(clock_delta)"
 START="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
 
 SQL_PID=""
-if [ "$WITH_SQLITE" = "1" ]; then
-  "$BIN/lat_probe" --db "$DBF" --seconds "$SEC" < /dev/null > "$TMP/sqlite.txt" 2>&1 &
+if [ "$WITH_PROBE" = "1" ]; then
+  "$BIN/lat_probe" --log-dir "$LOGD" --seconds "$SEC" < /dev/null > "$TMP/probe.txt" 2>&1 &
   SQL_PID=$!
 else
-  echo "dilewati (aktifkan dengan WITH_SQLITE=1 pada run terpisah)" > "$TMP/sqlite.txt"
+  echo "dilewati (aktifkan dengan WITH_PROBE=1 pada run terpisah)" > "$TMP/probe.txt"
 fi
 
 sleep 3
@@ -58,7 +52,7 @@ if [ "$WITH_LOOP" = "1" ]; then
 else
   echo "dilewati" > "$TMP/loop.txt"
 fi
-"$BIN/live_reader" --quiet --port "$PORT" --count $((SEC - 6)) --max-sec "$SEC" --sample-ms "$SAMPLE_MS" < /dev/null > "$TMP/live.txt" 2>&1 || true
+"$BIN/live_reader" --quiet --port "$PORT" --seconds $((SEC - 6)) < /dev/null > "$TMP/live.txt" 2>&1 || true
 [ -z "$SQL_PID" ] || wait "$SQL_PID" || true
 [ -z "$LOOP_PID" ] || wait "$LOOP_PID" || true
 END="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
@@ -66,29 +60,13 @@ CLK1="$(clock_delta)"
 CLK_JUMP="$(awk -v a="$CLK0" -v b="$CLK1" 'BEGIN{ printf "%.3f\n", b - a }')"
 CLK_BAD="$(awk -v j="$CLK_JUMP" 'BEGIN{ if (j > 0.2 || j < -0.2) print 1; else print 0 }')"
 
-journalctl -u "$SVC" --utc -o short-iso --no-pager --since "$START" --until "$END" > "$TMP/collector_t.log" 2>&1 || true
 journalctl -u "$SVC" --utc -o cat --no-pager --since "$START" --until "$END" > "$TMP/collector.log" 2>&1 || true
-grep -o 'in [0-9.]* ms' "$TMP/collector.log" | awk '{print $2}' | stats > "$TMP/flush.txt"
-grep -o 'lag_med=-\{0,1\}[0-9.]*' "$TMP/collector.log" | cut -d= -f2 | stats > "$TMP/lagmed.txt"
-grep -o 'lag_p99=-\{0,1\}[0-9.]*' "$TMP/collector.log" | cut -d= -f2 | stats > "$TMP/lagp99.txt"
-EVENTS="$(grep -cE '^GAP|\] conn[0-9]+ DOWN|WARN' "$TMP/collector.log" || true)"
+WARNS="$(grep -c 'WARN' "$TMP/collector.log" || true)"
+DOWNS="$(grep -cE '\] conn[0-9]+ DOWN' "$TMP/collector.log" || true)"
 RECONN="$(grep -o 'reconnect=[0-9]*' "$TMP/collector.log" | cut -d= -f2 | sort -n | tail -n 1)"
-BACKLOG="$(grep -c 'WARN db backlog' "$TMP/collector.log" || true)"
-
-grep '^live event' "$TMP/live.txt" > "$TMP/events.txt" || true
-NEV="$(wc -l < "$TMP/events.txt" | tr -d ' ')"
-: > "$TMP/around.txt"
-head -n 6 "$TMP/events.txt" | while read -r line; do
-  EP="$(echo "$line" | sed -n 's/.*bucket=\([0-9]*\).*/\1/p')"
-  [ -n "$EP" ] || continue
-  FROM="$(date -u -d "@$((EP - 1))" +%H:%M:%S)"
-  TO="$(date -u -d "@$((EP + 2))" +%H:%M:%S)"
-  {
-    echo "  $line"
-    awk -v a="$FROM" -v b="$TO" 'substr($1,12,8) >= a && substr($1,12,8) <= b { print "    " $0 }' \
-      "$TMP/collector_t.log" | cut -c1-140 | head -n 14
-  } >> "$TMP/around.txt"
-done
+SLOWINS="$(grep -c 'WARN tulis log lambat' "$TMP/collector.log" || true)"
+BACKLOG="$(grep -c 'WARN log backlog' "$TMP/collector.log" || true)"
+LASTEV="$(grep '^events:' "$TMP/collector.log" | tail -n 1)"
 
 if [ -f tools/clock_probe.py ]; then
   python3 tools/clock_probe.py > "$TMP/probe.txt" 2>&1 || true
@@ -97,7 +75,7 @@ else
 fi
 
 {
-  echo "latency report $(date '+%F %T')  bursa=${EX}  durasi=${SEC}s  sample-ms=${SAMPLE_MS}"
+  echo "latency report $(date '+%F %T')  bursa=${EX}  durasi=${SEC}s"
   echo
   echo "collector berjalan sejak: ${CSTART:-tidak diketahui}"
   echo "binary collector         : $(date -d "@$BIN_EPOCH" '+%F %T' 2>/dev/null || echo tidak ada)"
@@ -116,26 +94,19 @@ fi
   echo "[A] jam dan RTT ke Binance (clock_probe)"
   tail -n 5 "$TMP/probe.txt"
   echo
-  echo "[B] event ${EX} -> collector, ms"
-  echo "    lag_med  $(cat "$TMP/lagmed.txt")"
-  echo "    lag_p99  $(cat "$TMP/lagp99.txt")"
+  echo "[B] siaran event ${EX} (live_reader): bursa -> collector -> pembaca, ms"
+  grep '^live' "$TMP/live.txt" || cat "$TMP/live.txt"
   echo
-  echo "[C] label bucket -> tiba di model via TCP, ms"
-  grep '^live' "$TMP/live.txt" | grep -v '^live event' || cat "$TMP/live.txt"
+  echo "[C] event -> terbaca di log biner, ms"
+  grep '^lat' "$TMP/probe.txt" || cat "$TMP/probe.txt"
   echo
-  echo "[D] label bucket -> terlihat di SQLite, ms"
-  grep '^lat' "$TMP/sqlite.txt" || cat "$TMP/sqlite.txt"
+  echo "[D] penulisan ke log (baris terakhir collector)"
+  echo "    ${LASTEV:-tidak ada}"
   echo
-  echo "[E] flush batch ke SQLite, ms"
-  echo "    $(cat "$TMP/flush.txt")"
-  echo
-  echo "[F] bucket terpecah atau lambat: $NEV"
-  if [ "$NEV" -gt 0 ]; then cat "$TMP/around.txt"; else echo "  tidak ada"; fi
-  echo
-  echo "[G] kontrol loopback tanpa collector (loop_probe)"
+  echo "[E] kontrol loopback tanpa collector (loop_probe)"
   grep '^loop' "$TMP/loop.txt" | head -n 10 || cat "$TMP/loop.txt"
   echo
-  echo "kejadian (GAP/DOWN/WARN): $EVENTS   reconnect tertinggi: ${RECONN:-0}   peringatan db backlog: $BACKLOG"
+  echo "WARN: $WARNS   conn DOWN: $DOWNS   reconnect tertinggi: ${RECONN:-0}   tulis lambat: $SLOWINS   log backlog: $BACKLOG"
 } | tee "$OUT"
 echo "tersimpan: $OUT"
 [ "$CLK_BAD" = "0" ] || exit 3

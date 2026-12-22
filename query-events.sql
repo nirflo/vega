@@ -4,18 +4,13 @@
 --
 -- flags & 255: 0 = quote, 1 = koneksi naik, 2 = koneksi turun, 3 = event terbuang, 4 = keyframe.
 -- Baris kontrol (1, 2, 3) memakai symbol '_conn'; nomor koneksi ada di flags >> 8.
-INSTALL sqlite; LOAD sqlite;
-ATTACH 'hot.db' AS hot (TYPE sqlite, READ_ONLY);
-
--- Jam yang sudah diekspor (Parquet) digabung dengan jam yang masih di hot DB. Watermark wm_ev dalam ns.
+-- Jam yang sudah diekspor ada di Parquet. Jam berjalan (dan jam yang menunggu exporter) masih di log biner
+-- dan tidak terbaca dari SQL langsung; dari Python pakai tools/tail.py:
+--   from tail import attach_tail; con = attach_tail(duckdb.connect(), '/home/rocky/vega/data/bybit')
+-- yang membuat view events di bawah ini sebagai gabungan Parquet dan ekor.
 CREATE OR REPLACE VIEW events AS
 SELECT recv_us, ev_us, symbol, bid_px, ask_px, bid_qty, ask_qty, flags
-FROM read_parquet('events/date=*/hour=*/*.parquet', union_by_name = true)
-WHERE recv_us < (SELECT v / 1000 FROM hot.meta WHERE k = 'wm_ev')
-UNION ALL
-SELECT e.recv_us, e.ev_us, COALESCE(s.name, '_conn'), e.bid_px, e.ask_px, e.bid_qty, e.ask_qty, e.flags
-FROM hot.events e LEFT JOIN hot.symbols s ON s.id = e.sym
-WHERE e.recv_us >= (SELECT v / 1000 FROM hot.meta WHERE k = 'wm_ev');
+FROM read_parquet('events/date=*/hour=*/*.parquet', union_by_name = true);
 
 -- Hanya quote (perubahan dan keyframe). Keyframe sama bentuknya dengan quote.
 CREATE OR REPLACE VIEW quotes AS

@@ -1,6 +1,6 @@
 #pragma once
 // LiveServer: siarkan event ke klien lokal lewat TCP (127.0.0.1) segera setelah tiba, sebelum ditulis
-// ke SQLite. Klien yang lambat diputus; tidak pernah menahan writer.
+// ke disk. Klien yang lambat diputus; tidak pernah menahan writer.
 //
 // Protokol (little-endian), tiap frame: u32 tipe, u32 panjang payload, payload.
 //   tipe 1 = tabel simbol (dikirim sekali saat klien terhubung): JSON {"names":[...],"ids":[...]}
@@ -78,7 +78,7 @@ class LiveServer {
   LiveServer(const LiveServer&) = delete;
   LiveServer& operator=(const LiveServer&) = delete;
 
-  // Dipanggil pompa event, sebelum insert ke SQLite. Tidak pernah memblokir.
+  // Dipanggil pompa event, sebelum penulisan ke log. Tidak pernah memblokir.
   void publish_events(const Event* e, size_t n) { publish_frame(3u, e, n * sizeof(Event)); }
 
  private:
