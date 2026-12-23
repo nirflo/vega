@@ -67,6 +67,25 @@ inline int64_t wall_us() {
   return std::chrono::duration_cast<std::chrono::microseconds>(
              std::chrono::system_clock::now().time_since_epoch()).count();
 }
+
+// Ringkasan durasi (nanodetik) menjadi median, p99 dan maksimum dalam mikrodetik.
+struct DurSummary {
+  size_t n = 0;
+  double med_us = 0, p99_us = 0, max_us = 0;
+};
+inline DurSummary summarize_ns(std::vector<int64_t>& v) {
+  DurSummary s;
+  s.n = v.size();
+  if (v.empty()) return s;
+  const size_t m = v.size() / 2, p = v.size() * 99 / 100;
+  std::nth_element(v.begin(), v.begin() + m, v.end());
+  s.med_us = (double)v[m] / 1000.0;
+  std::nth_element(v.begin(), v.begin() + p, v.end());
+  s.p99_us = (double)v[p] / 1000.0;
+  s.max_us = (double)*std::max_element(v.begin(), v.end()) / 1000.0;
+  return s;
+}
+
 // tidur yang bisa dibatalkan
 inline void nap_ms(int ms, const std::atomic<bool>& stop) {
   while (ms > 0 && !stop.load(std::memory_order_relaxed)) {
@@ -270,6 +289,7 @@ class SbeConnection {
     size_t nsyms = 0, lag_n = 0, ovf_syms = 0;
     bool up = false;
     double lag_med_ms = 0, lag_p99_ms = 0;
+    DurSummary parse;  // durasi decode satu pesan
   };
 
   SbeConnection(int id, const BinanceConfig& cfg, std::vector<std::string> names,
@@ -280,6 +300,7 @@ class SbeConnection {
     index_.reserve(names_.size() * 2);
     for (size_t i = 0; i < names_.size(); ++i) index_.emplace(std::string_view(names_[i]), i);
     lag_.reserve(16384);
+    parse_ns_.reserve(16384);
   }
   ~SbeConnection() { request_stop(); join(); }
 
@@ -305,12 +326,15 @@ class SbeConnection {
 
   Stats take_stats() {
     Stats s;
-    std::vector<int64_t> lag;
+    std::vector<int64_t> lag, parse;
     {
       std::lock_guard<std::mutex> lk(mu_);
       lag.swap(lag_);
+      parse.swap(parse_ns_);
       lag_.reserve(16384);
+      parse_ns_.reserve(16384);
     }
+    s.parse = summarize_ns(parse);
     s.msgs = msgs_; s.bad = bad_; s.unknown = unknown_; s.overflow = overflow_;
     s.clamp = clamp_; s.ovf_syms = ovf_syms_;
     s.reconnects = reconnects_; s.nsyms = names_.size(); s.up = connected_;
@@ -485,7 +509,11 @@ class SbeConnection {
 
   void on_binary(const uint8_t* p, size_t n) {
     Bbo b;
-    switch (decode_bbo(p, n, b)) {
+    const auto t_dec0 = std::chrono::steady_clock::now();
+    const Dec dec = decode_bbo(p, n, b);
+    const int64_t dec_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now() - t_dec0).count();
+    switch (dec) {
       case Dec::Ok: break;
       case Dec::Unknown: ++unknown_; return;
       case Dec::Bad: ++bad_; return;
@@ -505,7 +533,10 @@ class SbeConnection {
     q.bid_px = b.bid_px; q.ask_px = b.ask_px;
     q.bid_qty = b.bid_qty; q.ask_qty = b.ask_qty;
     q.ev_us = b.ev_us; q.valid = true; q.streamed = true;
-    if ((m & 3) == 0 && lag_.size() < 16384) lag_.push_back(lag);
+    if ((m & 3) == 0 && lag_.size() < 16384) {
+      lag_.push_back(lag);
+      parse_ns_.push_back(dec_ns);
+    }
   }
 
   // true = reconnect
@@ -528,6 +559,7 @@ class SbeConnection {
   std::unordered_map<std::string_view, size_t> index_;
   std::mutex mu_;                      // quotes_ + lag_
   std::vector<int64_t> lag_;           // mikrodetik, sampel tiap 4 pesan
+  std::vector<int64_t> parse_ns_;      // nanodetik decode, disampel bersama lag_
   std::unordered_set<std::string> ovf_seen_;  // simbol yang sudah dicatat meluap (thread koneksi saja)
   std::mutex fd_mu_;
   int fd_ = -1;
@@ -607,11 +639,12 @@ class BinanceSbeFeed : public Feed {
       prev[i] = s.msgs;
       fprintf(stderr,
               "[sbe] conn%zu %s syms=%zu msg/s=%.0f lag_med=%.0fms lag_p99=%.0fms (n=%zu) "
-              "bad=%llu unk=%llu ovf=%llu clamp=%llu ovf_syms=%zu reconnect=%llu\n",
+              "bad=%llu unk=%llu ovf=%llu clamp=%llu ovf_syms=%zu reconnect=%llu "
+              "parse_med=%.0fus parse_p99=%.0fus parse_max=%.0fus\n",
               i, s.up ? "UP" : "DOWN", s.nsyms, rate, s.lag_med_ms, s.lag_p99_ms, s.lag_n,
               (unsigned long long)s.bad, (unsigned long long)s.unknown,
               (unsigned long long)s.overflow, (unsigned long long)s.clamp, s.ovf_syms,
-              (unsigned long long)s.reconnects);
+              (unsigned long long)s.reconnects, s.parse.med_us, s.parse.p99_us, s.parse.max_us);
       if (s.lag_n > 20 && (s.lag_med_ms > 500 || s.lag_med_ms < -500))
         fprintf(stderr, "[sbe] WARN conn%zu: lag median %.0f ms -> cek jam sistem (chrony/w32tm)\n",
                 i, s.lag_med_ms);

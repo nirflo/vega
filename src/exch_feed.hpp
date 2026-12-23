@@ -493,6 +493,7 @@ class ExchConnection {
     size_t nsyms = 0, lag_n = 0;
     bool up = false;
     double lag_med_ms = 0, lag_p99_ms = 0;
+    DurSummary parse;  // durasi parse satu frame
   };
 
   ExchConnection(int id, const ExchAdapter& ad, std::vector<ExchInst> insts, std::vector<int32_t> sym_ids,
@@ -504,6 +505,7 @@ class ExchConnection {
     index_.reserve(natives_.size() * 2);
     for (size_t i = 0; i < natives_.size(); ++i) index_.emplace(std::string_view(natives_[i]), i);
     lag_.reserve(16384);
+    parse_ns_.reserve(16384);
     upd_.reserve(64);
   }
   ~ExchConnection() { request_stop(); join(); }
@@ -528,12 +530,15 @@ class ExchConnection {
 
   Stats take_stats() {
     Stats s;
-    std::vector<int64_t> lag;
+    std::vector<int64_t> lag, parse;
     {
       std::lock_guard<std::mutex> lk(mu_);
       lag.swap(lag_);
+      parse.swap(parse_ns_);
       lag_.reserve(16384);
+      parse_ns_.reserve(16384);
     }
+    s.parse = summarize_ns(parse);
     s.msgs = msgs_; s.bad = bad_; s.unknown = unknown_;
     s.reconnects = reconnects_; s.nsyms = natives_.size(); s.up = connected_;
     s.lag_n = lag.size();
@@ -695,18 +700,22 @@ class ExchConnection {
   bool on_frame(const uint8_t* p, size_t n, bool binary) {
     upd_.clear();
     ExchAdapter::Parse r;
+    const auto t_parse0 = std::chrono::steady_clock::now();
     try {
       r = ad_.parse(p, n, binary, upd_);
     } catch (const std::exception&) {
       ++bad_;
       return false;
     }
+    const int64_t parse_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now() - t_parse0).count();
     if (r == ExchAdapter::Parse::Reconnect) return true;
     if (r == ExchAdapter::Parse::Unknown) { ++unknown_; return false; }
     if (r == ExchAdapter::Parse::Bad) { ++bad_; return false; }
     if (upd_.empty()) return false;
     const int64_t now_us = wall_us();
     std::lock_guard<std::mutex> lk(mu_);
+    if ((++frame_n_ & 3) == 0 && parse_ns_.size() < 16384) parse_ns_.push_back(parse_ns);
     if (kf_us_ > 0 && now_us / kf_us_ != kf_slot_) emit_keyframes(now_us);
     for (const ExchUpdate& u : upd_) {
       if (u.bid_px <= 0 || u.ask_px <= 0) continue;  // sisi kosong: pertahankan quote terakhir
@@ -732,6 +741,8 @@ class ExchConnection {
   std::unordered_map<std::string_view, size_t> index_;
   std::mutex mu_;                     // quotes_ + lag_
   std::vector<int64_t> lag_;          // mikrodetik, sampel tiap 4 update
+  std::vector<int64_t> parse_ns_;     // nanodetik parse, sampel tiap 4 frame
+  uint64_t frame_n_ = 0;              // thread koneksi saja
   std::vector<ExchUpdate> upd_;       // dipakai thread koneksi saja
   std::mutex fd_mu_;
   int fd_ = -1;
@@ -813,10 +824,10 @@ class ExchFeed : public Feed {
       prev[i] = s.msgs;
       fprintf(stderr,
               "[sbe] conn%zu %s syms=%zu msg/s=%.0f lag_med=%.0fms lag_p99=%.0fms (n=%zu) "
-              "bad=%llu unk=%llu reconnect=%llu\n",
+              "bad=%llu unk=%llu reconnect=%llu parse_med=%.0fus parse_p99=%.0fus parse_max=%.0fus\n",
               i, s.up ? "UP" : "DOWN", s.nsyms, rate, s.lag_med_ms, s.lag_p99_ms, s.lag_n,
               (unsigned long long)s.bad, (unsigned long long)s.unknown,
-              (unsigned long long)s.reconnects);
+              (unsigned long long)s.reconnects, s.parse.med_us, s.parse.p99_us, s.parse.max_us);
       if (s.lag_n > 20 && (s.lag_med_ms > 500 || s.lag_med_ms < -500))
         fprintf(stderr, "[sbe] WARN conn%zu: lag median %.0f ms -> cek jam sistem (chrony/w32tm)\n",
                 i, s.lag_med_ms);

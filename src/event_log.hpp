@@ -198,8 +198,10 @@ inline bool decode_symbols(const uint8_t* p, size_t bytes, uint32_t count, Symbo
 
 // Baca satu berkas. on_events(const FileInfo& sejauh_ini, const Event* e, size_t n) dipanggil per blok event
 // yang sah, dengan info.symbols sudah terisi bila blok simbol sudah lewat. Pointer hanya berlaku selama callback.
+// start: offset byte tempat pembacaan dimulai; harus batas blok (0 atau nilai valid_bytes dari pembacaan
+// sebelumnya). Blok simbol sebelum start tidak diterjemahkan, jadi info.symbols kosong bila start > header.
 template <class F>
-FileInfo read_file(const std::string& path, F&& on_events) {
+FileInfo read_file(const std::string& path, F&& on_events, size_t start = 0) {
   FileInfo info;
   int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
   if (fd < 0) {
@@ -237,7 +239,7 @@ FileInfo read_file(const std::string& path, F&& on_events) {
   info.hour_us = fh.hour_us;
   info.part = fh.part;
 
-  size_t off = kFileHeaderBytes;
+  size_t off = start > kFileHeaderBytes ? start : kFileHeaderBytes;
   while (off + kBlockHeaderBytes <= size) {
     BlockHeader bh;
     std::memcpy(&bh, base + off, sizeof bh);
