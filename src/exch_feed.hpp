@@ -61,7 +61,8 @@ struct ExchInst {
 struct ExchUpdate {
   std::string native;
   int64_t bid_px = 0, ask_px = 0, bid_qty = 0, ask_qty = 0;
-  int64_t ev_us = 0;  // waktu kejadian di bursa (mikrodetik); 0 = tidak tersedia
+  int64_t ev_us = 0;    // waktu kejadian di bursa (mikrodetik); 0 = tidak tersedia
+  int64_t push_us = 0;  // waktu bursa mendorong pesan ke klien (mikrodetik); 0 = tidak tersedia
 };
 
 class ExchAdapter {
@@ -375,7 +376,8 @@ class OkxAdapter final : public ExchAdapter {
 // ---------------------------------------------------------------- Bitget (SBE, books1)
 // wss://ws.bitget.com/v3/ws/public/sbe. Topik books1 (best bid/ask), frame biner SBE templateId 1002.
 // Root block: ts u64 @0, bid1Price i64 @8, bid1Size i64 @16, ask1Price i64 @24, ask1Size i64 @32,
-// priceExponent i8 @40, sizeExponent i8 @41, seq u64 @42, ...; lalu simbol: u8 panjang + byte.
+// priceExponent i8 @40, sizeExponent i8 @41, seq u64 @42, sts u64 @50 (waktu dorong stream service; hanya
+// dibaca bila blockLength >= 58 dan nilainya masuk akal), ...; lalu simbol: u8 panjang + byte.
 // Posisi simbol diambil dari blockLength di header (aman terhadap versi skema yang menambah field).
 class BitgetAdapter final : public ExchAdapter {
  public:
@@ -470,6 +472,13 @@ class BitgetAdapter final : public ExchAdapter {
     if (!to_fixed_1e8_sat(raq, qe, u.ask_qty, sat)) u.ask_qty = 0;
     u.native.assign((const char*)p + so + 1, len);
     u.ev_us = (int64_t)ts;
+    if (block >= 58) {
+      uint64_t sts;
+      std::memcpy(&sts, b + 50, 8);
+      // Terima hanya bila dalam 10 detik dari ts; selain itu offset/skema tidak dipercaya.
+      const int64_t d = (int64_t)sts - (int64_t)ts;
+      if (ts > 0 && sts > 0 && d > -10'000'000 && d < 10'000'000) u.push_us = (int64_t)sts;
+    }
     out.push_back(std::move(u));
     return Parse::Ok;
   }
@@ -493,7 +502,9 @@ class ExchConnection {
     size_t nsyms = 0, lag_n = 0;
     bool up = false;
     double lag_med_ms = 0, lag_p99_ms = 0;
-    DurSummary parse;  // durasi parse satu frame
+    DurSummary parse;   // durasi parse satu frame
+    DurSummary stream;  // push_us - ev_us: di dalam bursa (mesin pencocok ke stream service)
+    DurSummary net;     // recv_us - push_us: jaringan sampai thread baca kita
   };
 
   ExchConnection(int id, const ExchAdapter& ad, std::vector<ExchInst> insts, std::vector<int32_t> sym_ids,
@@ -506,6 +517,8 @@ class ExchConnection {
     for (size_t i = 0; i < natives_.size(); ++i) index_.emplace(std::string_view(natives_[i]), i);
     lag_.reserve(16384);
     parse_ns_.reserve(16384);
+    stream_ns_.reserve(16384);
+    net_ns_.reserve(16384);
     upd_.reserve(64);
   }
   ~ExchConnection() { request_stop(); join(); }
@@ -530,15 +543,21 @@ class ExchConnection {
 
   Stats take_stats() {
     Stats s;
-    std::vector<int64_t> lag, parse;
+    std::vector<int64_t> lag, parse, stream, net;
     {
       std::lock_guard<std::mutex> lk(mu_);
       lag.swap(lag_);
       parse.swap(parse_ns_);
+      stream.swap(stream_ns_);
+      net.swap(net_ns_);
       lag_.reserve(16384);
       parse_ns_.reserve(16384);
+      stream_ns_.reserve(16384);
+      net_ns_.reserve(16384);
     }
     s.parse = summarize_ns(parse);
+    s.stream = summarize_ns(stream);
+    s.net = summarize_ns(net);
     s.msgs = msgs_; s.bad = bad_; s.unknown = unknown_;
     s.reconnects = reconnects_; s.nsyms = natives_.size(); s.up = connected_;
     s.lag_n = lag.size();
@@ -728,7 +747,13 @@ class ExchConnection {
       q.bid_qty = u.bid_qty; q.ask_qty = u.ask_qty;
       q.ev_us = u.ev_us; q.valid = true; q.streamed = true;
       uint64_t m = ++msgs_;
-      if (u.ev_us > 0 && (m & 3) == 0 && lag_.size() < 16384) lag_.push_back(now_us - u.ev_us);
+      if (u.ev_us > 0 && (m & 3) == 0 && lag_.size() < 16384) {
+        lag_.push_back(now_us - u.ev_us);
+        if (u.push_us > 0) {  // disimpan sebagai nanodetik agar memakai summarize_ns
+          stream_ns_.push_back((u.push_us - u.ev_us) * 1000);
+          net_ns_.push_back((now_us - u.push_us) * 1000);
+        }
+      }
     }
     return false;
   }
@@ -742,6 +767,7 @@ class ExchConnection {
   std::mutex mu_;                     // quotes_ + lag_
   std::vector<int64_t> lag_;          // mikrodetik, sampel tiap 4 update
   std::vector<int64_t> parse_ns_;     // nanodetik parse, sampel tiap 4 frame
+  std::vector<int64_t> stream_ns_, net_ns_;  // nanodetik, disampel bersama lag_ (hanya bila push_us ada)
   uint64_t frame_n_ = 0;              // thread koneksi saja
   std::vector<ExchUpdate> upd_;       // dipakai thread koneksi saja
   std::mutex fd_mu_;
@@ -828,6 +854,10 @@ class ExchFeed : public Feed {
               i, s.up ? "UP" : "DOWN", s.nsyms, rate, s.lag_med_ms, s.lag_p99_ms, s.lag_n,
               (unsigned long long)s.bad, (unsigned long long)s.unknown,
               (unsigned long long)s.reconnects, s.parse.med_us, s.parse.p99_us, s.parse.max_us);
+      if (s.stream.n > 0)
+        fprintf(stderr, "[sbe] conn%zu split: bursa_med=%.1fms bursa_p99=%.1fms jaringan_med=%.1fms jaringan_p99=%.1fms (n=%zu)\n",
+                i, s.stream.med_us / 1000.0, s.stream.p99_us / 1000.0, s.net.med_us / 1000.0,
+                s.net.p99_us / 1000.0, s.stream.n);
       if (s.lag_n > 20 && (s.lag_med_ms > 500 || s.lag_med_ms < -500))
         fprintf(stderr, "[sbe] WARN conn%zu: lag median %.0f ms -> cek jam sistem (chrony/w32tm)\n",
                 i, s.lag_med_ms);
