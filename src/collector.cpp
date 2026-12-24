@@ -9,7 +9,7 @@
 // jadi keduanya tidak pernah berebut berkas yang sama. Kegagalan menulis (disk penuh, I/O error) menghentikan
 // proses; systemd menyalakannya lagi dan bagian file baru dibuat.
 //
-//   --feed sim|binance|bybit|okx|bitget   (default sim)
+//   --feed sim|binance|bybit|okx|bitget|bitget-v2   (default sim)
 //   --symbols N          sim: jumlah simbol (default 2500); bursa: ambil N simbol merata (default: semua aktif)
 //   --conns N            jumlah koneksi WebSocket minimum (default 3); ditambah bila simbol melebihi batas per koneksi
 //   --rest-host H        binance: data-api.binance.vision; bursa lain: host REST bawaan bursa
@@ -160,7 +160,7 @@ int main(int argc, char** argv) {
       symbols_json = make_symbols_json(names, ids);
       feed = std::make_unique<vega::ExchFeed>(adapter, insts, ids, bcfg.connections, keyframe_sec);
     } else {
-      fprintf(stderr, "fatal: --feed harus sim, binance, bybit, okx, atau bitget\n");
+      fprintf(stderr, "fatal: --feed harus sim, binance, bybit, okx, bitget, atau bitget-v2\n");
       return 1;
     }
     if (keyframe_sec > 0) fprintf(stderr, "keyframe: tiap %d detik\n", keyframe_sec);

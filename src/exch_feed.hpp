@@ -79,6 +79,10 @@ class ExchAdapter {
   virtual std::string port() const { return "443"; }
   virtual std::string path() const = 0;
   virtual size_t max_per_conn() const = 0;
+  // Batas jumlah koneksi (0 = tanpa batas). Bila simbol melebihi batas x max_per_conn, tiap koneksi memuat lebih banyak.
+  virtual size_t max_conns() const { return 0; }
+  // Jeda antar start koneksi, agar tidak menabrak batas percobaan koneksi bursa.
+  virtual int stagger_ms() const { return kStaggerMs; }
   virtual int subscribe_gap_ms() const { return 250; }
   // Ping aplikasi (0 = server yang memulai ping). Dikirim dari thread koneksi di sela pembacaan.
   virtual int ping_ms() const { return 0; }
@@ -379,7 +383,7 @@ class OkxAdapter final : public ExchAdapter {
 // priceExponent i8 @40, sizeExponent i8 @41, seq u64 @42, sts u64 @50 (waktu dorong stream service; hanya
 // dibaca bila blockLength >= 58 dan nilainya masuk akal), ...; lalu simbol: u8 panjang + byte.
 // Posisi simbol diambil dari blockLength di header (aman terhadap versi skema yang menambah field).
-class BitgetAdapter final : public ExchAdapter {
+class BitgetAdapter : public ExchAdapter {
  public:
   explicit BitgetAdapter(ExchOpts o) : o_(std::move(o)) {}
   const char* tag() const override { return "bitget"; }
@@ -487,10 +491,94 @@ class BitgetAdapter final : public ExchAdapter {
   ExchOpts o_;
 };
 
+// ---------------------------------------------------------------- Bitget v2 (JSON, books1)
+// wss://ws.bitget.com/v2/ws/public, channel books1 (1 level): snapshot JSON tiap ada perubahan (maks tiap 10 ms).
+// Pesan: {"action":"snapshot","arg":{"instType":"SPOT","channel":"books1","instId":"BTCUSDT"},
+//         "data":[{"asks":[["harga","qty"]],"bids":[["harga","qty"]],"ts":"ms",...}]}
+// Daftar simbol memakai REST yang sama dengan BitgetAdapter (himpunan simbol online v2 dan v3 identik).
+// Batas Bitget (dokumen WebSocket): saran kurang dari 50 channel per koneksi, maksimum 100 koneksi per IP,
+// 300 permintaan koneksi per IP per 5 menit, 240 permintaan subscribe per jam per koneksi, ping tiap 30 detik.
+// Koneksi dibatasi 90 agar ada sisa dari batas 100; bila simbol lebih banyak, tiap koneksi memuat lebih dari 49.
+class BitgetV2Adapter final : public BitgetAdapter {
+ public:
+  explicit BitgetV2Adapter(ExchOpts o) : BitgetAdapter(std::move(o)) {}
+  std::string path() const override { return "/v2/ws/public"; }
+  size_t max_per_conn() const override { return 49; }
+  size_t max_conns() const override { return 90; }
+  int stagger_ms() const override { return 500; }
+
+  std::vector<std::string> subscribe_msgs(const std::vector<std::string>& natives) const override {
+    std::vector<std::string> msgs;
+    for (size_t i = 0; i < natives.size(); i += 50) {  // satu pesan < 4096 byte untuk 50 simbol
+      size_t end = std::min(natives.size(), i + 50);
+      std::string m = R"({"op":"subscribe","args":[)";
+      for (size_t j = i; j < end; ++j) {
+        if (j > i) m += ',';
+        m += R"({"instType":"SPOT","channel":"books1","instId":")";
+        m += natives[j];
+        m += "\"}";
+      }
+      m += "]}";
+      msgs.push_back(std::move(m));
+    }
+    return msgs;
+  }
+
+  Parse parse(const uint8_t* p, size_t n, bool binary, std::vector<ExchUpdate>& out) const override {
+    if (binary) return Parse::Unknown;
+    if (n == 4 && std::memcmp(p, "pong", 4) == 0) return Parse::Ok;
+    unsigned char buf[8192];
+    json::monotonic_resource mr(buf, sizeof buf);
+    json::error_code ec;
+    json::value jv = json::parse(std::string_view((const char*)p, n), ec, &mr);
+    if (ec || !jv.is_object()) return Parse::Bad;
+    const auto& o = jv.as_object();
+    const json::value* arg = jfind(o, "arg");
+    const json::value* data = jfind(o, "data");
+    if (!arg || !arg->is_object() || !data || !data->is_array()) {  // balasan subscribe atau error
+      if (jfield(o, "event") == "error")
+        fprintf(stderr, "[bitget] pesan server: %.*s\n", (int)std::min<size_t>(n, 200), (const char*)p);
+      return Parse::Ok;
+    }
+    const json::object& ao = arg->as_object();
+    if (jfield(ao, "channel") != "books1") return Parse::Unknown;
+    const std::string_view inst = jfield(ao, "instId");
+    for (const auto& e : data->as_array()) {
+      if (!e.is_object()) return Parse::Bad;
+      const auto& d = e.as_object();
+      const json::value* asks = jfind(d, "asks");
+      const json::value* bids = jfind(d, "bids");
+      if (!asks || !bids || !asks->is_array() || !bids->is_array()) return Parse::Bad;
+      if (asks->as_array().empty() || bids->as_array().empty()) continue;  // sisi kosong: tidak ada quote
+      const auto& aa = asks->as_array()[0].as_array();
+      const auto& bb = bids->as_array()[0].as_array();
+      ExchUpdate u;
+      if (!parse_decimal_1e8(jsv(bb.at(0)), u.bid_px) || !parse_decimal_1e8(jsv(aa.at(0)), u.ask_px))
+        return Parse::Bad;
+      parse_qty_1e8_sat(jsv(bb.at(1)), u.bid_qty);
+      parse_qty_1e8_sat(jsv(aa.at(1)), u.ask_qty);
+      u.native = std::string(inst);
+      u.ev_us = ms_text_to_us(jfield(d, "ts"));
+      out.push_back(std::move(u));
+    }
+    return Parse::Ok;
+  }
+
+ private:
+  // "1700000000123" (ms) -> mikrodetik; 0 bila bukan angka.
+  static int64_t ms_text_to_us(std::string_view ts) {
+    int64_t ms = 0;
+    if (ts.empty()) return 0;
+    for (char c : ts) { if (c < '0' || c > '9') return 0; ms = ms * 10 + (c - '0'); }
+    return ms * 1000;
+  }
+};
+
 inline std::shared_ptr<ExchAdapter> make_adapter(const std::string& kind, const ExchOpts& o) {
   if (kind == "bybit") return std::make_shared<BybitAdapter>(o);
   if (kind == "okx") return std::make_shared<OkxAdapter>(o);
   if (kind == "bitget") return std::make_shared<BitgetAdapter>(o);
+  if (kind == "bitget-v2") return std::make_shared<BitgetV2Adapter>(o);
   return nullptr;
 }
 
@@ -792,7 +880,12 @@ class ExchFeed : public Feed {
       : ad_(std::move(ad)), n_total_(insts.size()) {
     size_t per = std::max<size_t>(1, ad_->max_per_conn());
     size_t need = (insts.size() + per - 1) / per;
+    const size_t cap = ad_->max_conns();
+    if (cap > 0 && need > cap)
+      fprintf(stderr, "[sbe] WARN %s: %zu simbol melebihi %zu koneksi x %zu simbol; koneksi dibatasi %zu\n",
+              ad_->tag(), insts.size(), cap, per, cap);
     size_t n = std::max<size_t>((size_t)std::max(connections, 1), need);
+    if (cap > 0) n = std::min(n, cap);
     n = std::max<size_t>(1, std::min(n, insts.size()));
     std::vector<std::vector<ExchInst>> ins(n);
     std::vector<std::vector<int32_t>> id(n);
@@ -824,7 +917,7 @@ class ExchFeed : public Feed {
       // start koneksi bertahap (stagger) supaya tidak menabrak batas percobaan koneksi
       if (started < conns_.size() && ms >= next_start) {
         conns_[started++]->start();
-        next_start = ms + kStaggerMs;
+        next_start = ms + ad_->stagger_ms();
       }
       if (ms - last_wd >= 1000) {
         for (auto& c : conns_) c->watchdog(ms);
