@@ -16,6 +16,7 @@
 //   --sbe-host H         binance: stream-sbe.binance.com; bursa lain: host WebSocket bawaan bursa
 //   --log-dir DIR        direktori log event biner (wajib); berkas ev-YYYYMMDDHH-NNN.evl dan symbols.tsv
 //   --event-port P       siaran event ke model (127.0.0.1:P, frame tipe 3); 0 = mati (default)
+//   --cache-sec N        lama event disimpan di RAM untuk klien yang meminta riwayat (default 300)
 //   --keyframe-sec N     interval keyframe: keadaan terakhir tiap simbol ditulis ulang tiap N detik, selaras
 //                        dengan kelipatan N sejak epoch (default 3600 = tiap awal jam); 0 = mati
 //   --okx-channel C      okx: bbo-tbt (default, 10 ms, otomatis turun ke tickers bila ditolak) atau tickers (100 ms)
@@ -71,6 +72,7 @@ int main(int argc, char** argv) {
   std::string feed_kind = "sim";
   int n_sym = -1;  // -1 = default per jenis feed
   int event_port = 0;
+  int cache_sec = 300;
   int keyframe_sec = kDefaultKeyframeSec;
   vega::BinanceConfig bcfg;
   vega::ExchOpts xopts;  // host yang diatur eksplisit untuk bursa selain Binance
@@ -82,6 +84,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--rest-host") && i + 1 < argc) { bcfg.rest_host = argv[++i]; xopts.rest_host = bcfg.rest_host; }
     else if (!strcmp(argv[i], "--sbe-host") && i + 1 < argc) { bcfg.sbe_host = argv[++i]; xopts.ws_host = bcfg.sbe_host; }
     else if (!strcmp(argv[i], "--event-port") && i + 1 < argc) event_port = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--cache-sec") && i + 1 < argc) cache_sec = std::max(0, atoi(argv[++i]));
     else if (!strcmp(argv[i], "--keyframe-sec") && i + 1 < argc) keyframe_sec = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--okx-channel") && i + 1 < argc) xopts.okx_channel = argv[++i];
     else if (!strcmp(argv[i], "--events")) { /* sekarang selalu aktif */ }
@@ -170,7 +173,7 @@ int main(int argc, char** argv) {
     std::unique_ptr<LiveServer> live;
     if (event_port > 0) {
       try {
-        live = std::make_unique<LiveServer>(event_port, symbols_json);
+        live = std::make_unique<LiveServer>(event_port, symbols_json, cache_sec);
       } catch (const std::exception& e) {
         fprintf(stderr, "[live] siaran event dimatikan: %s\n", e.what());
       }
